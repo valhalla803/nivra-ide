@@ -315,6 +315,22 @@ impl App {
                     return;
                 }
 
+                if rect_contains(self.layout.scrollbar_area, col, row) {
+                    self.set_focus(Focus::Editor);
+                    self.dragging_scrollbar = true;
+                    self.scroll_editor_from_scrollbar(row);
+                    return;
+                }
+
+                if self.outline_visible && rect_contains(self.layout.outline_area, col, row) {
+                    let rel = row.saturating_sub(self.layout.outline_area.y) as usize;
+                    if let Some(&target_line) = self.layout.outline_lines.get(rel) {
+                        self.set_focus(Focus::Editor);
+                        self.workspace.active_mut().jump_to(target_line, 0);
+                    }
+                    return;
+                }
+
                 if rect_contains(self.layout.editor_text, col, row) {
                     // Clicking into the editor closes the search bar so typing edits immediately
                     self.search = None;
@@ -379,6 +395,10 @@ impl App {
                     self.terminal_height = new_h;
                     return;
                 }
+                if self.dragging_scrollbar {
+                    self.scroll_editor_from_scrollbar(row);
+                    return;
+                }
                 if self.dragging_editor {
                     let rect = self.layout.editor_text;
                     let text_start_x = rect.x + self.layout.gutter_width;
@@ -406,6 +426,7 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.dragging_editor = false;
+                self.dragging_scrollbar = false;
                 self.resizing_terminal = false;
             }
             MouseEventKind::ScrollUp => {
@@ -439,6 +460,8 @@ impl App {
                 {
                     self.git_follow_selected = false;
                     self.git_scroll_y = self.git_scroll_y.saturating_sub(3);
+                } else if rect_contains(self.layout.scrollbar_area, col, row) {
+                    self.workspace.active_mut().scroll_lines(-5);
                 } else if rect_contains(self.layout.editor_text, col, row) {
                     self.workspace.active_mut().scroll_lines(-3);
                 }
@@ -475,6 +498,8 @@ impl App {
                     self.git_follow_selected = false;
                     let max_scroll = self.git.entries.len().saturating_sub(1);
                     self.git_scroll_y = (self.git_scroll_y + 3).min(max_scroll);
+                } else if rect_contains(self.layout.scrollbar_area, col, row) {
+                    self.workspace.active_mut().scroll_lines(5);
                 } else if rect_contains(self.layout.editor_text, col, row) {
                     self.workspace.active_mut().scroll_lines(3);
                 }
@@ -490,6 +515,26 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn scroll_editor_from_scrollbar(&mut self, row: u16) {
+        let area = self.layout.scrollbar_area;
+        if area.height == 0 {
+            return;
+        }
+        let clamped_y = row.clamp(area.y, area.y + area.height.saturating_sub(1));
+        let rel_row = clamped_y.saturating_sub(area.y) as usize;
+        let rows = area.height as usize;
+        let view_h = self.last_view_height;
+        let editor = self.workspace.active_mut();
+        let total = editor.buffer.len_lines().max(1);
+        let max_scroll = total.saturating_sub(view_h);
+        editor.follow_cursor = false;
+        if rows <= 1 || max_scroll == 0 {
+            editor.scroll_y = 0;
+        } else {
+            editor.scroll_y = (rel_row * max_scroll) / (rows - 1);
         }
     }
 }

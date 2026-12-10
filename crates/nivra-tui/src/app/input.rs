@@ -209,6 +209,10 @@ impl App {
                 self.open_goto_line();
                 return;
             }
+            KeyCode::Char('o') | KeyCode::Char('O') if alt && !ctrl => {
+                self.outline_visible = !self.outline_visible;
+                return;
+            }
             KeyCode::Char('g') | KeyCode::Char('G') if alt => {
                 self.open_git_tab();
                 return;

@@ -37,6 +37,9 @@ pub struct UiLayout {
     pub finder_popup: Rect,
     pub finder_list: Rect,
     pub modal_popup: Rect,
+    pub scrollbar_area: Rect,
+    pub outline_area: Rect,
+    pub outline_lines: Vec<usize>,
 }
 
 pub fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {

@@ -1,4 +1,6 @@
 mod chrome;
+mod outline;
+mod scrollbar;
 mod spans;
 
 use chrome::{render_search_bar, render_tabs};
@@ -47,7 +49,29 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         render_search_bar(frame, bar, &mut app.layout, chunks[1]);
     }
 
-    let text_area = chunks[2];
+    let (text_area, scrollbar_area, outline_area) = if app.outline_visible && chunks[2].width >= 60
+    {
+        let hsplit = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(scrollbar::SCROLLBAR_WIDTH),
+                Constraint::Length(outline::OUTLINE_WIDTH),
+            ])
+            .split(chunks[2]);
+        (hsplit[0], Some(hsplit[1]), Some(hsplit[2]))
+    } else if chunks[2].width >= 12 {
+        let hsplit = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(scrollbar::SCROLLBAR_WIDTH),
+            ])
+            .split(chunks[2]);
+        (hsplit[0], Some(hsplit[1]), None)
+    } else {
+        (chunks[2], None, None)
+    };
     let total_lines_pre = app.workspace.active().buffer.len_lines();
     let num_width = total_lines_pre.max(1).to_string().len().max(4);
     let gutter_width: u16 = (num_width + 2) as u16;
@@ -232,6 +256,13 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         if cursor_x < text_area.x + text_area.width && cursor_y < text_area.y + text_area.height {
             frame.set_cursor_position((cursor_x, cursor_y));
         }
+    }
+
+    if let Some(sb_area) = scrollbar_area {
+        scrollbar::render(frame, app, sb_area, view_height, &search_matches);
+    }
+    if let Some(ol_area) = outline_area {
+        outline::render(frame, app, ol_area);
     }
 }
 

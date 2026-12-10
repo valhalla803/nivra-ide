@@ -146,6 +146,14 @@ impl App {
                 let _ = self.explorer.rebuild();
                 self.status_message = Some("Explorer refreshed".to_string());
             }
+            CommandId::ToggleOutline => {
+                self.outline_visible = !self.outline_visible;
+                self.status_message = Some(if self.outline_visible {
+                    "Code Outline shown (Alt+O)".to_string()
+                } else {
+                    "Code Outline hidden".to_string()
+                });
+            }
             CommandId::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;
                 if !self.sidebar_visible && self.focus == Focus::Sidebar {
