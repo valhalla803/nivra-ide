@@ -104,7 +104,7 @@ nivra/
 ### Build & Run
 ```bash
 git clone https://github.com/valhalla803/nivra-ide.git
-cd nivra
+cd nivra-ide
 cargo run --release -- main.py
 ```
 
