@@ -1,5 +1,8 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+const MAX_DEPTH: usize = 64;
 
 const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -35,7 +38,11 @@ pub struct QuickFinder {
 impl QuickFinder {
     pub fn new(root: &Path) -> Self {
         let mut entries = Vec::new();
-        collect_files(root, root, &mut entries);
+        let mut visited = HashSet::new();
+        if let Ok(canon) = fs::canonicalize(root) {
+            visited.insert(canon);
+        }
+        collect_files(root, root, 0, &mut visited, &mut entries);
         entries.sort_by(|a, b| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()));
 
         let mut finder = Self {
@@ -117,7 +124,17 @@ impl QuickFinder {
     }
 }
 
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<FinderEntry>) {
+fn collect_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<FinderEntry>,
+) {
+    if depth >= MAX_DEPTH {
+        return;
+    }
+
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
@@ -128,7 +145,12 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<FinderEntry>) {
 
         if path.is_dir() {
             if !IGNORED_DIRS.contains(&name.as_str()) {
-                collect_files(root, &path, out);
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if visited.insert(canon) {
+                    collect_files(root, &path, depth + 1, visited, out);
+                }
             }
         } else if let Ok(rel) = path.strip_prefix(root) {
             out.push(FinderEntry {
@@ -140,9 +162,11 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<FinderEntry>) {
 }
 
 fn fuzzy_score(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
-    let q_chars: Vec<char> = query.to_lowercase().chars().collect();
+    let q_chars: Vec<char> = query
+        .chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
     let c_chars: Vec<char> = candidate.chars().collect();
-    let c_lower: Vec<char> = candidate.to_lowercase().chars().collect();
 
     let mut indices = Vec::with_capacity(q_chars.len());
     let mut qi = 0;
@@ -155,7 +179,8 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
         .map(|pos| candidate[..=pos].chars().count())
         .unwrap_or(0);
 
-    for (ci, &ch) in c_lower.iter().enumerate() {
+    for (ci, &orig_ch) in c_chars.iter().enumerate() {
+        let ch = orig_ch.to_lowercase().next().unwrap_or(orig_ch);
         if qi < q_chars.len() && ch == q_chars[qi] {
             score += 10;
 
