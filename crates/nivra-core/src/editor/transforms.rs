@@ -136,7 +136,7 @@ impl Editor {
         }
         lines.push(self.line_text_clean(start_row - 1));
 
-        let new_cursor = (self.cursor_row - 1, self.cursor_col);
+        let new_cursor = (self.cursor_row.saturating_sub(1), self.cursor_col);
         self.selection_anchor = self
             .selection_anchor
             .map(|(r, c)| (r.saturating_sub(1), c));
@@ -146,6 +146,7 @@ impl Editor {
     pub fn move_lines_down(&mut self) {
         self.follow_cursor = true;
         let (start_row, end_row) = self.selected_line_bounds();
+        let max_row = self.buffer.len_lines().saturating_sub(1);
         if end_row + 1 >= self.buffer.len_lines() {
             return;
         }
@@ -155,8 +156,10 @@ impl Editor {
             lines.push(self.line_text_clean(row));
         }
 
-        let new_cursor = (self.cursor_row + 1, self.cursor_col);
-        self.selection_anchor = self.selection_anchor.map(|(r, c)| (r + 1, c));
+        let new_cursor = ((self.cursor_row + 1).min(max_row), self.cursor_col);
+        self.selection_anchor = self
+            .selection_anchor
+            .map(|(r, c)| ((r + 1).min(max_row), c));
         self.replace_line_range(start_row, end_row + 1, &lines, new_cursor);
     }
 
@@ -193,8 +196,9 @@ impl Editor {
 
         // If cursor is right after a word (e.g. `s|`), look one char to the left.
         if !is_ident(chars[idx]) {
-            if self.cursor_col > 0 && is_ident(chars[self.cursor_col - 1]) {
-                idx = self.cursor_col - 1;
+            let prev_idx = self.cursor_col.saturating_sub(1);
+            if self.cursor_col > 0 && prev_idx < chars.len() && is_ident(chars[prev_idx]) {
+                idx = prev_idx;
             } else {
                 return None;
             }
