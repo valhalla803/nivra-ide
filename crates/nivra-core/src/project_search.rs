@@ -14,6 +14,7 @@ const IGNORED_DIRS: &[&str] = &[
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RESULTS: usize = 500;
+const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct ProjectMatch {
@@ -57,20 +58,22 @@ impl ProjectSearch {
             return;
         }
 
-        let query_chars: Vec<char> = if self.case_sensitive {
-            self.query.chars().collect()
-        } else {
-            self.query.chars().flat_map(|c| c.to_lowercase()).collect()
-        };
-
+        let query_chars: Vec<char> = self.query.chars().collect();
         if query_chars.is_empty() {
             return;
+        }
+
+        let mut visited_dirs = HashSet::new();
+        if let Ok(canon) = fs::canonicalize(root) {
+            visited_dirs.insert(canon);
         }
 
         let mut matched_files = HashSet::new();
         search_dir(
             root,
             root,
+            0,
+            &mut visited_dirs,
             &query_chars,
             self.case_sensitive,
             &mut self.results,
@@ -107,15 +110,18 @@ impl ProjectSearch {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_dir(
     root: &Path,
     dir: &Path,
+    depth: usize,
+    visited_dirs: &mut HashSet<PathBuf>,
     query: &[char],
     case_sensitive: bool,
     out: &mut Vec<ProjectMatch>,
     matched_files: &mut HashSet<PathBuf>,
 ) {
-    if out.len() >= MAX_RESULTS {
+    if out.len() >= MAX_RESULTS || depth >= MAX_DEPTH {
         return;
     }
 
@@ -141,15 +147,29 @@ fn search_dir(
 
         if path.is_dir() {
             if !IGNORED_DIRS.contains(&name.as_str()) {
-                search_dir(root, &path, query, case_sensitive, out, matched_files);
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if visited_dirs.insert(canon) {
+                    search_dir(
+                        root,
+                        &path,
+                        depth + 1,
+                        visited_dirs,
+                        query,
+                        case_sensitive,
+                        out,
+                        matched_files,
+                    );
+                }
             }
             continue;
         }
 
-        let Ok(meta) = entry.metadata() else {
+        let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
-        if meta.len() > MAX_FILE_BYTES {
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
             continue;
         }
 
@@ -206,7 +226,7 @@ fn search_file(
                 if case_sensitive {
                     lc == query[i]
                 } else {
-                    lc.to_lowercase().next() == Some(query[i])
+                    lc.to_lowercase().eq(query[i].to_lowercase())
                 }
             });
 
