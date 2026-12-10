@@ -186,6 +186,9 @@ impl App {
     pub fn open_file_in_workspace(&mut self, path: PathBuf) {
         if self.workspace.open_file(path).is_ok() {
             self.focus = Focus::Editor;
+            self.hover = None;
+            self.completion = None;
+            self.refresh_search();
             self.check_lsp_for_active_file();
             self.sync_active_to_lsp();
         }

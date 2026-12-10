@@ -48,6 +48,8 @@ impl App {
                                 self.workspace.select_tab(hit.idx);
                                 self.focus = Focus::Editor;
                             }
+                            self.hover = None;
+                            self.refresh_search();
                             return;
                         }
                     }
@@ -133,6 +135,9 @@ impl App {
                     for hit in self.layout.tabs.clone() {
                         if col >= hit.start_x && col < hit.end_x {
                             self.workspace.close_tab(hit.idx);
+                            self.hover = None;
+                            self.completion = None;
+                            self.refresh_search();
                             return;
                         }
                     }

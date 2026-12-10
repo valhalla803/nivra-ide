@@ -290,6 +290,10 @@ impl Editor {
     }
 
     pub fn replace_range(&mut self, start: usize, end: usize, replacement: &str) {
+        let len = self.buffer.len_chars();
+        if start > end || end > len {
+            return;
+        }
         self.selection_anchor = None;
         let start_pos = self.char_idx_to_pos(start);
         self.remove_range(start, end, start_pos);
@@ -306,6 +310,10 @@ impl Editor {
         self.selection_anchor = None;
         // Replace from bottom to top so earlier character offsets remain valid.
         for m in matches.iter().rev() {
+            let len = self.buffer.len_chars();
+            if m.start_char > m.end_char || m.end_char > len {
+                continue;
+            }
             let start_pos = self.char_idx_to_pos(m.start_char);
             self.remove_range(m.start_char, m.end_char, start_pos);
             self.jump_to(start_pos.0, start_pos.1);

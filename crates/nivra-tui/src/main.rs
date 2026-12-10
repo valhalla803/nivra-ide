@@ -25,6 +25,14 @@ fn main() -> io::Result<()> {
     let mut app = App::new(file_path, root_dir)?;
 
     let mut terminal = ratatui::init();
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+        default_hook(info);
+    }));
+
     let _ = execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture);
     let _ = execute!(
         io::stdout(),
