@@ -11,29 +11,57 @@ use ratatui::{
 pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let t = theme::current();
     let is_focused = app.focus == Focus::Terminal;
+    let has_overlay = app.has_overlay();
     let border_color = if is_focused { t.accent } else { t.border };
+
+    let scroll_offset = app
+        .terminal
+        .as_ref()
+        .map(|term| term.scroll_offset())
+        .unwrap_or(0);
+    let exited = app
+        .terminal
+        .as_ref()
+        .map(|term| term.is_exited())
+        .unwrap_or(true);
+
+    let mut title_spans = vec![
+        Span::styled(
+            " \u{f120} TERMINAL ",
+            Style::default()
+                .fg(if is_focused { t.accent } else { t.text_muted })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" F4 / Ctrl+` Toggle ", Style::default().fg(t.text_muted)),
+    ];
+    if scroll_offset > 0 {
+        title_spans.push(Span::styled(
+            format!(" [Scrolled +{}] ", scroll_offset),
+            Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if exited {
+        title_spans.push(Span::styled(
+            " [Exited — Enter to restart] ",
+            Style::default().fg(t.error).add_modifier(Modifier::BOLD),
+        ));
+    }
 
     let block = Block::default()
         .borders(Borders::TOP)
         .border_style(Style::default().fg(border_color))
-        .title(Line::from(vec![
-            Span::styled(
-                " \u{f120} TERMINAL ",
-                Style::default()
-                    .fg(if is_focused { t.accent } else { t.text_muted })
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                " F4 / Ctrl+` Toggle ",
-                Style::default().fg(t.text_muted),
-            ),
-        ]));
+        .title(Line::from(title_spans));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
     app.layout.terminal_area = area;
 
     let Some(term) = app.terminal.as_mut() else {
+        let msg = Paragraph::new(Line::from(Span::styled(
+            " Terminal closed. Press Enter to start a new shell.",
+            Style::default().fg(t.text_muted),
+        )));
+        frame.render_widget(msg, inner);
         return;
     };
 
@@ -77,7 +105,14 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
     if let Some((lines, (cur_row, cur_col), hide_cursor)) = snapshot {
         frame.render_widget(Paragraph::new(lines), inner);
-        if is_focused && !hide_cursor && cur_row < inner.height && cur_col < inner.width {
+        if is_focused
+            && !has_overlay
+            && !exited
+            && scroll_offset == 0
+            && !hide_cursor
+            && cur_row < inner.height
+            && cur_col < inner.width
+        {
             frame.set_cursor_position((inner.x + cur_col, inner.y + cur_row));
         }
     }

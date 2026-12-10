@@ -16,6 +16,8 @@ pub struct Theme {
     pub text_main: Color,
     pub text_muted: Color,
     pub dirty: Color,
+    pub warning: Color,
+    pub error: Color,
 }
 
 const THEMES: &[Theme] = &[
@@ -34,6 +36,8 @@ const THEMES: &[Theme] = &[
         text_main: Color::Rgb(205, 214, 244),
         text_muted: Color::Rgb(127, 132, 156),
         dirty: Color::Rgb(249, 226, 175),
+        warning: Color::Rgb(249, 226, 175),
+        error: Color::Rgb(243, 139, 168),
     },
     Theme {
         name: "Tokyo Night",
@@ -50,6 +54,8 @@ const THEMES: &[Theme] = &[
         text_main: Color::Rgb(192, 202, 245),
         text_muted: Color::Rgb(86, 95, 137),
         dirty: Color::Rgb(224, 175, 104),
+        warning: Color::Rgb(224, 175, 104),
+        error: Color::Rgb(247, 118, 142),
     },
     Theme {
         name: "Gruvbox Dark",
@@ -66,6 +72,8 @@ const THEMES: &[Theme] = &[
         text_main: Color::Rgb(235, 219, 178),
         text_muted: Color::Rgb(146, 131, 116),
         dirty: Color::Rgb(254, 128, 25),
+        warning: Color::Rgb(250, 189, 47),
+        error: Color::Rgb(251, 73, 52),
     },
 ];
 
@@ -79,4 +87,11 @@ pub fn cycle() -> &'static Theme {
     let next = (CURRENT.load(Ordering::Relaxed) + 1) % THEMES.len();
     CURRENT.store(next, Ordering::Relaxed);
     &THEMES[next]
+}
+
+pub fn rgb_tuple(color: Color) -> (u8, u8, u8) {
+    match color {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (205, 214, 244),
+    }
 }

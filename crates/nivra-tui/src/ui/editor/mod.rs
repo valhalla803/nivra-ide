@@ -25,7 +25,9 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         None => 0,
     };
 
-    let cursor_diag = app.diagnostic_at_cursor().cloned();
+    let cursor_diag = app
+        .diagnostic_at_cursor_with_index()
+        .map(|(d, idx, total)| (d.clone(), idx, total));
     let diag_bar_height: u16 = if cursor_diag.is_some() { 1 } else { 0 };
 
     let chunks = Layout::default()
@@ -41,8 +43,8 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     app.layout.tab_bar = chunks[0];
     render_tabs(frame, app, chunks[0]);
 
-    if let Some(bar) = &app.search {
-        render_search_bar(frame, bar, chunks[1]);
+    if let Some(bar) = app.search.as_mut() {
+        render_search_bar(frame, bar, &mut app.layout, chunks[1]);
     }
 
     let text_area = chunks[2];
@@ -71,6 +73,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let file_diags = app.active_diagnostics().to_vec();
 
+    let has_overlay = app.has_overlay();
     let editor = app.workspace.active_mut();
     editor.adjust_scroll(view_height, view_width);
 
@@ -80,7 +83,9 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         .map(|l| line_visual_col(&l.to_string(), editor.cursor_col))
         .unwrap_or(0);
 
-    if view_width > 0
+    // Only auto-follow cursor horizontally when follow_cursor is enabled
+    if editor.follow_cursor
+        && view_width > 0
         && editor.cursor_row >= editor.scroll_y
         && editor.cursor_row < editor.scroll_y + view_height
     {
@@ -94,6 +99,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let selection = editor.selection_range();
     let total_lines = editor.buffer.len_lines();
     let end_row = (editor.scroll_y + view_height).min(total_lines);
+    let fallback_rgb = theme::rgb_tuple(t.text_main);
 
     let mut lines = Vec::with_capacity(view_height);
 
@@ -141,8 +147,8 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
         let worst_severity = row_diags.iter().map(|(_, _, sev)| *sev).min();
         let (marker, marker_color) = match worst_severity {
-            Some(DiagnosticSeverity::Error) => ("● ", Color::Rgb(243, 139, 168)),
-            Some(DiagnosticSeverity::Warning) => ("● ", Color::Rgb(249, 226, 175)),
+            Some(DiagnosticSeverity::Error) => ("● ", t.error),
+            Some(DiagnosticSeverity::Warning) => ("● ", t.warning),
             Some(DiagnosticSeverity::Information | DiagnosticSeverity::Hint) => {
                 ("● ", Color::Rgb(137, 180, 250))
             }
@@ -159,7 +165,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             Span::styled(marker, Style::default().fg(marker_color).bg(row_bg)),
         ];
 
-        let emitted = if let Some(hl_line) = editor.highlighted_lines.get(row) {
+        let mut emitted = if let Some(hl_line) = editor.highlighted_lines.get(row) {
             push_highlighted_spans(
                 &mut spans,
                 hl_line,
@@ -175,7 +181,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             let clean = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
             let fallback = [HighlightSpan {
                 text: clean,
-                rgb: (205, 214, 244),
+                rgb: fallback_rgb,
             }];
             push_highlighted_spans(
                 &mut spans,
@@ -189,6 +195,14 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             )
         };
 
+        // Highlight newline/empty-line selection cell when selection spans past EOL
+        if let Some((_, sel_end)) = sel_cols {
+            if sel_end == usize::MAX && emitted < view_width {
+                spans.push(Span::styled(" ", Style::default().bg(t.bg_selection)));
+                emitted += 1;
+            }
+        }
+
         if is_current && selection.is_none() && emitted < view_width {
             spans.push(Span::styled(
                 " ".repeat(view_width - emitted),
@@ -201,16 +215,13 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
     frame.render_widget(Paragraph::new(lines), text_area);
 
-    if let Some(diag) = cursor_diag {
-        render_diagnostic_bar(frame, &diag, chunks[3]);
+    if let Some((diag, idx, total)) = cursor_diag {
+        render_diagnostic_bar(frame, &diag, idx, total, chunks[3]);
     }
 
     if app.focus == Focus::Editor
-        && app.prompt.is_none()
-        && app.finder.is_none()
+        && !has_overlay
         && app.search.is_none()
-        && app.palette.is_none()
-        && app.modal.is_none()
         && editor.cursor_row >= editor.scroll_y
         && editor.cursor_row < editor.scroll_y + view_height
         && cursor_vis_col >= editor.scroll_x
@@ -224,14 +235,25 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn render_diagnostic_bar(frame: &mut Frame, diag: &Diagnostic, area: Rect) {
+fn render_diagnostic_bar(
+    frame: &mut Frame,
+    diag: &Diagnostic,
+    idx: usize,
+    total: usize,
+    area: Rect,
+) {
     let t = theme::current();
     let (icon, color) = match diag.severity {
-        DiagnosticSeverity::Error => ("✕", Color::Rgb(243, 139, 168)),
-        DiagnosticSeverity::Warning => ("▲", Color::Rgb(249, 226, 175)),
+        DiagnosticSeverity::Error => ("✕", t.error),
+        DiagnosticSeverity::Warning => ("▲", t.warning),
         DiagnosticSeverity::Information | DiagnosticSeverity::Hint => {
             ("ℹ", Color::Rgb(137, 180, 250))
         }
+    };
+    let count_badge = if total > 1 {
+        format!("({}/{}) ", idx, total)
+    } else {
+        String::new()
     };
     let src = diag
         .source
@@ -245,6 +267,10 @@ fn render_diagnostic_bar(frame: &mut Frame, diag: &Diagnostic, area: Rect) {
                 .fg(color)
                 .bg(t.bg_surface)
                 .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            count_badge,
+            Style::default().fg(t.text_muted).bg(t.bg_surface),
         ),
         Span::styled(
             format!("{}{}", src, diag.message),

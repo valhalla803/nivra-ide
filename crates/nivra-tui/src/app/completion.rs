@@ -10,6 +10,8 @@ pub struct CompletionPopup {
     pub scroll_y: usize,
     pub start_row: usize,
     pub start_col: usize,
+    pub initial_col: usize,
+    pub allow_empty_prefix: bool,
 }
 
 impl CompletionPopup {
@@ -17,7 +19,9 @@ impl CompletionPopup {
         items: Vec<CompletionItem>,
         start_row: usize,
         start_col: usize,
+        initial_col: usize,
         prefix: &str,
+        allow_empty_prefix: bool,
     ) -> Self {
         let mut popup = Self {
             items,
@@ -26,6 +30,8 @@ impl CompletionPopup {
             scroll_y: 0,
             start_row,
             start_col,
+            initial_col,
+            allow_empty_prefix,
         };
         popup.refilter(prefix);
         popup
@@ -105,7 +111,16 @@ impl App {
                     .is_some_and(|p| p == path);
                 if active_matches && self.focus == Focus::Editor {
                     let (start_row, start_col, prefix) = self.completion_prefix();
-                    let popup = CompletionPopup::new(items, start_row, start_col, &prefix);
+                    let cur_col = self.workspace.active().cursor_col;
+                    let allow_empty = prefix.is_empty();
+                    let popup = CompletionPopup::new(
+                        items,
+                        start_row,
+                        start_col,
+                        cur_col,
+                        &prefix,
+                        allow_empty,
+                    );
                     if !popup.filtered.is_empty() {
                         self.completion = Some(popup);
                     }
@@ -119,7 +134,7 @@ impl App {
             if since.elapsed() >= Duration::from_millis(100) {
                 self.completion_pending_since = None;
                 if self.focus == Focus::Editor && self.completion.is_none() {
-                    self.trigger_completion();
+                    self.trigger_completion(false);
                 }
             }
         }
@@ -140,7 +155,7 @@ impl App {
         (row, start, prefix)
     }
 
-    pub(super) fn trigger_completion(&mut self) {
+    pub(super) fn trigger_completion(&mut self, manual: bool) {
         self.flush_lsp_changes();
         let utf16_col = self.active_utf16_col();
         let editor = self.workspace.active();
@@ -151,6 +166,11 @@ impl App {
         self.completion_seq = self.completion_seq.wrapping_add(1);
         self.lsp
             .request_completion(path, row, utf16_col, self.completion_seq);
+        if manual {
+            if let Some(p) = self.completion.as_mut() {
+                p.allow_empty_prefix = true;
+            }
+        }
     }
 
     pub(super) fn accept_completion(&mut self) {
@@ -161,19 +181,27 @@ impl App {
             return;
         };
 
-        // If the server provided a textEdit range on the current line, apply it directly.
+        // If the server provided a textEdit range on the current line, adjust end_col for edits
+        // made since the popup opened (typing or backspacing).
         if let Some((sl, sc_u16, el, ec_u16)) = item.replace_range {
             let editor = self.workspace.active();
             if sl == el && sl == editor.cursor_row && sl < editor.buffer.len_lines() {
                 let line = editor.buffer.line(sl).to_string();
                 let clean = line.trim_end_matches(&['\r', '\n'][..]);
-                let start_col = utf16_col_to_char(clean, sc_u16);
-                let end_col = utf16_col_to_char(clean, ec_u16).max(editor.cursor_col);
+                let line_len = clean.chars().count();
+                let start_col = utf16_col_to_char(clean, sc_u16).min(line_len);
+                let orig_end = utf16_col_to_char(clean, ec_u16).min(line_len);
+                let delta = editor.cursor_col as isize - popup.initial_col as isize;
+                let adjusted_end = (orig_end as isize + delta)
+                    .max(start_col as isize)
+                    .min(line_len as isize) as usize;
+                let end_col = adjusted_end.max(editor.cursor_col.min(line_len));
                 let line_start = editor.buffer.line_to_char(sl);
                 let start_char = line_start + start_col;
                 let end_char = (line_start + end_col).min(editor.buffer.len_chars());
                 let insert_text = item.insert_text;
                 self.edit_active(|e| {
+                    e.selection_anchor = None;
                     e.replace_range(start_char, end_char, &insert_text);
                 });
                 return;
@@ -185,7 +213,6 @@ impl App {
         let cur_col = self.workspace.active().cursor_col;
 
         self.edit_active(|e| {
-            // Clear any active selection first so backspaces don't delete text before start_col.
             e.selection_anchor = None;
             if e.cursor_row == popup.start_row && cur_row == popup.start_row {
                 let line_start = e.buffer.line_to_char(cur_row);
@@ -211,7 +238,7 @@ impl App {
             if row != popup.start_row
                 || cur_col < popup.start_col
                 || start_col != popup.start_col
-                || (prefix.is_empty() && !after_trigger)
+                || (prefix.is_empty() && !after_trigger && !popup.allow_empty_prefix)
             {
                 self.completion = None;
                 return;

@@ -32,6 +32,22 @@ impl Workspace {
         &mut self.buffers[self.active]
     }
 
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.buffers.iter().any(|b| b.is_dirty)
+    }
+
+    pub fn active_is_dirty(&self) -> bool {
+        self.buffers.get(self.active).is_some_and(|b| b.is_dirty)
+    }
+
+    pub fn tab_is_dirty(&self, idx: usize) -> bool {
+        self.buffers.get(idx).is_some_and(|b| b.is_dirty)
+    }
+
+    pub fn save_active_as(&mut self, path: PathBuf) -> io::Result<()> {
+        self.buffers[self.active].save_as(path, &self.highlighter)
+    }
+
     pub fn edit_active<F>(&mut self, edit: F)
     where
         F: FnOnce(&mut Editor),
@@ -89,7 +105,6 @@ impl Workspace {
         let mut reloaded = Editor::open(existing_path, &self.highlighter)?;
         reloaded.jump_to(old_row, old_col);
         self.buffers[idx] = reloaded;
-        self.active = idx;
         Ok(true)
     }
 
@@ -150,7 +165,6 @@ impl Workspace {
     pub fn handle_path_deleted(&mut self, deleted_path: &Path) {
         let deleted_resolved = resolve_path(deleted_path);
         let mut removed_before_active = 0usize;
-        let mut active_was_removed = false;
 
         let mut keep = Vec::with_capacity(self.buffers.len());
         for (idx, buf) in self.buffers.drain(..).enumerate() {
@@ -161,8 +175,6 @@ impl Workspace {
             if matches_deleted {
                 if idx < self.active {
                     removed_before_active += 1;
-                } else if idx == self.active {
-                    active_was_removed = true;
                 }
             } else {
                 keep.push(buf);
@@ -174,20 +186,39 @@ impl Workspace {
             self.buffers.push(Editor::new());
             self.active = 0;
         } else {
-            self.active = self.active.saturating_sub(removed_before_active);
-            if active_was_removed || self.active >= self.buffers.len() {
-                self.active = self.buffers.len() - 1;
-            }
+            self.active = self
+                .active
+                .saturating_sub(removed_before_active)
+                .min(self.buffers.len() - 1);
         }
     }
 
     pub fn save_all(&mut self) -> io::Result<()> {
-        for buf in &mut self.buffers {
-            if buf.is_dirty && buf.file_path.is_some() {
-                buf.save()?;
-            }
+        let (_, _, errors) = self.save_all_detailed();
+        if let Some(first_err) = errors.into_iter().next() {
+            return Err(io::Error::new(io::ErrorKind::Other, first_err));
         }
         Ok(())
+    }
+
+    pub fn save_all_detailed(&mut self) -> (usize, usize, Vec<String>) {
+        let mut saved = 0usize;
+        let mut skipped_untitled = 0usize;
+        let mut errors = Vec::new();
+        for buf in &mut self.buffers {
+            if !buf.is_dirty {
+                continue;
+            }
+            if buf.file_path.is_none() {
+                skipped_untitled += 1;
+                continue;
+            }
+            match buf.save() {
+                Ok(()) => saved += 1,
+                Err(e) => errors.push(format!("{}: {}", buf.display_name(), e)),
+            }
+        }
+        (saved, skipped_untitled, errors)
     }
 
     pub fn select_tab(&mut self, idx: usize) {
@@ -226,18 +257,30 @@ fn resolve_path(path: &Path) -> PathBuf {
         return canon;
     }
     let abs = if path.is_absolute() {
-        path.to_path_buf()
+        normalize_components(path)
     } else {
         std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
+            .map(|cwd| normalize_components(&cwd.join(path)))
+            .unwrap_or_else(|_| normalize_components(path))
     };
-    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
-        if let Ok(canon_parent) = parent.canonicalize() {
-            return canon_parent.join(name);
+
+    // Walk up ancestors until one exists and canonicalize it, then re-attach missing tail.
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
         }
+        if let Ok(canon_parent) = parent.canonicalize() {
+            let mut out = canon_parent;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cur = parent;
     }
-    normalize_components(&abs)
+    abs
 }
 
 fn normalize_components(path: &Path) -> PathBuf {

@@ -15,6 +15,7 @@ impl Editor {
 
     pub fn toggle_comment(&mut self) {
         self.follow_cursor = true;
+        self.desired_col = None;
         let ext = self
             .file_path
             .as_ref()
@@ -49,7 +50,8 @@ impl Editor {
             all_commented = false;
         }
 
-        self.selection_anchor = None;
+        let old_anchor = self.selection_anchor;
+        let mut new_anchor = old_anchor;
         self.history.begin_group();
 
         for row in (start_row..=end_row).rev() {
@@ -69,28 +71,38 @@ impl Editor {
                     prefix_len
                 };
                 let del_start = line_start + indent;
-                let cur_col = self.cursor_col.saturating_sub(if row == self.cursor_row {
-                    remove_len
+                let cur_col = if row == self.cursor_row && self.cursor_col > indent {
+                    self.cursor_col.saturating_sub(remove_len).max(indent)
                 } else {
-                    0
-                });
+                    self.cursor_col
+                };
+                if let Some((ar, ac)) = new_anchor {
+                    if row == ar && ac > indent {
+                        new_anchor = Some((ar, ac.saturating_sub(remove_len).max(indent)));
+                    }
+                }
                 self.remove_range(del_start, del_start + remove_len, (self.cursor_row, cur_col));
             } else {
                 let insert_col = min_indent.min(trimmed_nl.chars().count());
                 let old_pos = (self.cursor_row, self.cursor_col);
-                self.cursor_row = row;
-                self.cursor_col = insert_col;
                 let text = format!("{} ", prefix);
-                let new_col = if row == old_pos.0 {
-                    old_pos.1 + prefix_len + 1
+                let added = prefix_len + 1;
+                let new_col = if row == old_pos.0 && old_pos.1 >= insert_col {
+                    old_pos.1 + added
                 } else {
                     old_pos.1
                 };
-                self.insert_raw(&text, (old_pos.0, new_col));
+                if let Some((ar, ac)) = new_anchor {
+                    if row == ar && ac >= insert_col {
+                        new_anchor = Some((ar, ac + added));
+                    }
+                }
+                self.insert_raw_at(line_start + insert_col, &text, old_pos, (old_pos.0, new_col));
             }
         }
 
         self.history.end_group();
+        self.selection_anchor = new_anchor;
     }
 
     fn line_text_clean(&self, row: usize) -> String {
@@ -115,21 +127,22 @@ impl Editor {
             self.buffer.len_chars()
         };
 
-        let mut replacement = new_lines.join("\n");
+        let nl = self.line_ending;
+        let mut replacement = new_lines.join(nl);
         if end_row + 1 < self.buffer.len_lines() {
-            replacement.push('\n');
+            replacement.push_str(nl);
         }
 
+        let saved_before = (self.cursor_row, self.cursor_col);
         self.history.begin_group();
         self.remove_range(start_char, end_char, (start_row, 0));
-        self.cursor_row = start_row;
-        self.cursor_col = 0;
-        self.insert_raw(&replacement, target_cursor);
+        self.insert_raw_at(start_char, &replacement, saved_before, target_cursor);
         self.history.end_group();
     }
 
     pub fn move_lines_up(&mut self) {
         self.follow_cursor = true;
+        self.desired_col = None;
         let (start_row, end_row) = self.selected_line_bounds();
         if start_row == 0 {
             return;
@@ -150,6 +163,7 @@ impl Editor {
 
     pub fn move_lines_down(&mut self) {
         self.follow_cursor = true;
+        self.desired_col = None;
         let (start_row, end_row) = self.selected_line_bounds();
         let max_row = self.buffer.len_lines().saturating_sub(1);
         if end_row + 1 >= self.buffer.len_lines() {
@@ -161,15 +175,28 @@ impl Editor {
             lines.push(self.line_text_clean(row));
         }
 
-        let new_cursor = ((self.cursor_row + 1).min(max_row), self.cursor_col);
-        self.selection_anchor = self
-            .selection_anchor
-            .map(|(r, c)| ((r + 1).min(max_row), c));
+        let linewise_at_bottom = self
+            .selection_range()
+            .is_some_and(|((sr, _), (er, ec))| er > sr && ec == 0 && er == max_row);
+
+        let new_cursor = if linewise_at_bottom && self.cursor_row == max_row {
+            (max_row, self.line_len(end_row))
+        } else {
+            ((self.cursor_row + 1).min(max_row), self.cursor_col)
+        };
+        self.selection_anchor = self.selection_anchor.map(|(r, c)| {
+            if linewise_at_bottom && r == max_row {
+                (max_row, self.line_len(end_row))
+            } else {
+                ((r + 1).min(max_row), c)
+            }
+        });
         self.replace_line_range(start_row, end_row + 1, &lines, new_cursor);
     }
 
     pub fn duplicate_lines_down(&mut self) {
         self.follow_cursor = true;
+        self.desired_col = None;
         let (start_row, end_row) = self.selected_line_bounds();
         let count = end_row - start_row + 1;
 
@@ -181,7 +208,8 @@ impl Editor {
         let mut combined = block.clone();
         combined.extend(block);
 
-        let new_cursor = (self.cursor_row + count, self.cursor_col);
+        let cursor_in_bounds = self.cursor_row.clamp(start_row, end_row);
+        let new_cursor = (cursor_in_bounds + count, self.cursor_col);
         self.selection_anchor = None;
         self.replace_line_range(start_row, end_row, &combined, new_cursor);
     }
@@ -223,6 +251,7 @@ impl Editor {
 
     pub fn rename_word(&mut self, old_word: &str, new_word: &str) -> usize {
         self.follow_cursor = true;
+        self.desired_col = None;
         if old_word.is_empty() || old_word == new_word {
             return 0;
         }

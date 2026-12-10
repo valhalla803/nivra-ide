@@ -1,5 +1,5 @@
 use crate::app::App;
-use crate::layout::line_visual_col;
+use crate::layout::{char_display_width, line_visual_col, str_display_width};
 use crate::theme;
 use nivra_lsp::CompletionKind;
 use ratatui::{
@@ -69,6 +69,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         width: box_width,
         height: box_height,
     };
+    app.layout.completion_popup = rect;
 
     frame.render_widget(Clear, rect);
 
@@ -101,10 +102,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 label_style = label_style.add_modifier(Modifier::BOLD);
             }
 
-            let prefix_cols = 4; // "▎" + " f "
+            let prefix_cols = 3; // "▎" (1) + icon (1) + " " (1)
             let avail = inner_width.saturating_sub(prefix_cols);
-            let label: String = item.label.chars().take(avail).collect();
-            let label_len = label.chars().count();
+            let label = truncate_to_width(&item.label, avail);
+            let label_w = str_display_width(&label);
 
             let mut spans = vec![
                 Span::styled(
@@ -115,13 +116,13 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 Span::styled(label, label_style),
             ];
 
-            let rem = avail.saturating_sub(label_len);
+            let rem = avail.saturating_sub(label_w);
             if let Some(detail) = &item.detail {
                 if rem > 3 {
                     let detail_max = rem - 2;
-                    let detail_short: String = detail.chars().take(detail_max).collect();
-                    let detail_len = detail_short.chars().count();
-                    let gap = rem.saturating_sub(detail_len);
+                    let detail_short = truncate_to_width(detail, detail_max);
+                    let detail_w = str_display_width(&detail_short);
+                    let gap = rem.saturating_sub(detail_w);
                     spans.push(Span::styled(" ".repeat(gap), Style::default().bg(bg)));
                     spans.push(Span::styled(
                         detail_short,
@@ -139,6 +140,20 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         .collect();
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn truncate_to_width(s: &str, max_width: usize) -> String {
+    let mut out = String::new();
+    let mut w = 0usize;
+    for c in s.chars() {
+        let cw = char_display_width(c);
+        if w + cw > max_width {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out
 }
 
 fn kind_icon(kind: CompletionKind) -> (&'static str, Color) {

@@ -1,5 +1,6 @@
 use crate::app::App;
 use crate::icons;
+use crate::layout::{char_display_width, str_display_width};
 use crate::theme;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -16,8 +17,12 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let t = theme::current();
 
     let area = frame.area();
-    let popup_width = (area.width * 60 / 100).clamp(44, 80).min(area.width.saturating_sub(4));
-    let popup_height = (area.height * 60 / 100).clamp(10, 22).min(area.height.saturating_sub(4));
+    let popup_width = (area.width * 60 / 100)
+        .clamp(44, 80)
+        .min(area.width.saturating_sub(4));
+    let popup_height = (area.height * 60 / 100)
+        .clamp(10, 22)
+        .min(area.height.saturating_sub(4));
 
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(popup_width)) / 2,
@@ -25,6 +30,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         width: popup_width,
         height: popup_height,
     };
+    app.layout.finder_popup = popup;
 
     frame.render_widget(Clear, popup);
 
@@ -51,14 +57,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         ])
         .split(inner);
 
+    let input_width = chunks[0].width.saturating_sub(3) as usize;
+    let (visible_query, cursor_x_off) = app.finder_input.visible_slice(input_width.max(1));
+    let pad = input_width.saturating_sub(str_display_width(&visible_query));
+
     let input_line = Line::from(vec![
         Span::styled(" \u{f002} ", Style::default().fg(t.accent).bg(t.bg_surface)),
         Span::styled(
-            format!(
-                "{:<width$}",
-                finder.query,
-                width = chunks[0].width.saturating_sub(3) as usize
-            ),
+            format!("{}{}", visible_query, " ".repeat(pad)),
             Style::default().fg(t.text_main).bg(t.bg_surface),
         ),
     ]);
@@ -71,6 +77,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     );
 
     let list_area = chunks[2];
+    app.layout.finder_list = list_area;
     let view_height = list_area.height as usize;
     finder.adjust_scroll(view_height);
 
@@ -98,14 +105,43 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                         if is_selected { "▎ " } else { "  " },
                         Style::default().fg(t.accent).bg(bg),
                     ),
-                    Span::styled(format!("{} ", glyph), Style::default().fg(glyph_color).bg(bg)),
+                    Span::styled(
+                        format!("{} ", glyph),
+                        Style::default().fg(glyph_color).bg(bg),
+                    ),
                 ];
 
                 let available = width.saturating_sub(4);
-                let mut shown = 0;
+                let path_chars: Vec<char> = entry.rel_path.chars().collect();
+                let total_w = str_display_width(&entry.rel_path);
 
-                for (ci, ch) in entry.rel_path.chars().enumerate() {
-                    if shown >= available {
+                // Left-elide long paths so the filename is always visible
+                let (start_idx, elided) = if total_w > available && available > 1 {
+                    let mut tail_w = 0usize;
+                    let mut idx = path_chars.len();
+                    let budget = available - 1; // reserve 1 col for '…'
+                    while idx > 0 {
+                        let cw = char_display_width(path_chars[idx - 1]);
+                        if tail_w + cw > budget {
+                            break;
+                        }
+                        tail_w += cw;
+                        idx -= 1;
+                    }
+                    (idx, true)
+                } else {
+                    (0, false)
+                };
+
+                let mut shown = 0usize;
+                if elided {
+                    spans.push(Span::styled("…", Style::default().fg(t.text_muted).bg(bg)));
+                    shown += 1;
+                }
+
+                for (ci, &ch) in path_chars.iter().enumerate().skip(start_idx) {
+                    let cw = char_display_width(ch);
+                    if shown + cw > available {
                         break;
                     }
                     let is_hit = m.matched_indices.contains(&ci);
@@ -124,7 +160,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                     }
 
                     spans.push(Span::styled(ch.to_string(), style));
-                    shown += 1;
+                    shown += cw;
                 }
 
                 let pad = available.saturating_sub(shown);
@@ -139,8 +175,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     frame.render_widget(Paragraph::new(lines), list_area);
 
-    let cursor_x =
-        chunks[0].x + 3 + (finder.query.chars().count() as u16).min(chunks[0].width.saturating_sub(4));
+    let cursor_x = chunks[0].x + 3 + cursor_x_off;
     let cursor_y = chunks[0].y;
     frame.set_cursor_position((cursor_x, cursor_y));
 }

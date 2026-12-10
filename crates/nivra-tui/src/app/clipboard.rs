@@ -6,41 +6,53 @@ impl App {
     pub(super) fn set_clipboard(&mut self, text: String) {
         self.fallback_clipboard = text.clone();
 
+        // Try in-process arboard first (fast, non-blocking, cross-platform)
+        if let Some(cb) = self.clipboard.as_mut() {
+            if cb.set_text(text.clone()).is_ok() {
+                return;
+            }
+        }
+
+        // Fall back to Wayland / X11 CLI utilities
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             if write_to_command("wl-copy", &[], &text) {
                 return;
             }
         }
         if std::env::var_os("DISPLAY").is_some() {
-            if write_to_command("xclip", &["-selection", "clipboard"], &text)
-                || write_to_command("xsel", &["--clipboard", "--input"], &text)
-            {
-                return;
-            }
-        }
-        if let Some(cb) = self.clipboard.as_mut() {
-            let _ = cb.set_text(text);
+            let _ = write_to_command("xclip", &["-selection", "clipboard"], &text)
+                || write_to_command("xsel", &["--clipboard", "--input"], &text);
         }
     }
 
     pub(super) fn get_clipboard(&mut self) -> String {
+        // Try in-process arboard first (avoids xclip/wl-paste hangs)
+        if let Some(cb) = self.clipboard.as_mut() {
+            if let Ok(text) = cb.get_text() {
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+        }
+
+        // Fall back to Wayland / X11 CLI utilities when arboard is unavailable or empty
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             if let Some(text) = read_from_command("wl-paste", &["--no-newline"]) {
-                return text;
+                if !text.is_empty() {
+                    return text;
+                }
             }
         }
         if std::env::var_os("DISPLAY").is_some() {
             if let Some(text) = read_from_command("xclip", &["-selection", "clipboard", "-o"])
                 .or_else(|| read_from_command("xsel", &["--clipboard", "--output"]))
             {
-                return text;
+                if !text.is_empty() {
+                    return text;
+                }
             }
         }
-        if let Some(cb) = self.clipboard.as_mut() {
-            if let Ok(text) = cb.get_text() {
-                return text;
-            }
-        }
+
         self.fallback_clipboard.clone()
     }
 }

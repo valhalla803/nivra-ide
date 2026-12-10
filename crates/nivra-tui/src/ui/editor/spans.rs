@@ -1,4 +1,4 @@
-use crate::layout::{char_display_width, TAB_WIDTH};
+use crate::layout::char_display_width_at;
 use crate::theme;
 use nivra_core::HighlightSpan;
 use nivra_lsp::DiagnosticSeverity;
@@ -31,10 +31,15 @@ fn cell_bg(
     row_bg
 }
 
-fn has_diag_at(abs_col: usize, row_diags: &[(usize, usize, DiagnosticSeverity)]) -> bool {
+fn diag_severity_at(
+    abs_col: usize,
+    row_diags: &[(usize, usize, DiagnosticSeverity)],
+) -> Option<DiagnosticSeverity> {
     row_diags
         .iter()
-        .any(|&(s, e, _)| abs_col >= s && abs_col < e)
+        .filter(|&&(s, e, _)| abs_col >= s && abs_col < e)
+        .map(|&(_, _, sev)| sev)
+        .min()
 }
 
 pub(super) fn push_highlighted_spans(
@@ -51,6 +56,7 @@ pub(super) fn push_highlighted_spans(
         return 0;
     }
 
+    let t = theme::current();
     let mut char_col = 0usize;
     let mut vis_col = 0usize;
     let mut emitted = 0usize;
@@ -71,14 +77,22 @@ pub(super) fn push_highlighted_spans(
 
     'outer: for token in tokens {
         let (r, g, b) = token.rgb;
-        let fg = Color::Rgb(r, g, b);
+        let base_fg = Color::Rgb(r, g, b);
 
         for c in token.text.chars() {
             if emitted >= view_width {
                 break 'outer;
             }
 
-            let w = char_display_width(c);
+            // Sanitize stray control characters (except tab) so terminal cells aren't corrupted
+            let cp = c as u32;
+            let render_c = if (cp < 0x20 && c != '\t') || cp == 0x7F {
+                '·'
+            } else {
+                c
+            };
+
+            let w = char_display_width_at(render_c, vis_col);
             let next_vis = vis_col + w;
 
             if next_vis <= scroll_x {
@@ -87,49 +101,57 @@ pub(super) fn push_highlighted_spans(
                 continue;
             }
 
-            let (bg, ul) = if has_overlays {
+            let (bg, diag_sev) = if has_overlays {
                 (
                     cell_bg(char_col, row_bg, sel_cols, row_matches),
-                    has_diag_at(char_col, row_diags),
+                    diag_severity_at(char_col, row_diags),
                 )
             } else {
-                (row_bg, false)
+                (row_bg, None)
             };
 
-            let mut style = Style::default().fg(fg).bg(bg);
-            if ul {
+            let mut fg = base_fg;
+            let mut style = Style::default().bg(bg);
+            if let Some(sev) = diag_sev {
                 style = style.add_modifier(Modifier::UNDERLINED);
+                fg = match sev {
+                    DiagnosticSeverity::Error => t.error,
+                    DiagnosticSeverity::Warning => t.warning,
+                    DiagnosticSeverity::Information | DiagnosticSeverity::Hint => base_fg,
+                };
             }
+            style = style.fg(fg);
 
             if cur_style != Some(style) {
                 flush(out, &mut cur_buf, &mut cur_style);
                 cur_style = Some(style);
             }
 
-            if c == '\t' {
+            if render_c == '\t' {
                 let start_in_tab = scroll_x.saturating_sub(vis_col);
-                let avail = TAB_WIDTH
-                    .saturating_sub(start_in_tab)
-                    .min(view_width - emitted);
+                let avail = w.saturating_sub(start_in_tab).min(view_width - emitted);
                 for _ in 0..avail {
                     cur_buf.push(' ');
                 }
                 emitted += avail;
             } else if w == 0 {
                 if vis_col >= scroll_x && emitted > 0 {
-                    cur_buf.push(c);
+                    cur_buf.push(render_c);
                 }
             } else if vis_col < scroll_x {
                 // Wide character partially scrolled off the left edge
-                cur_buf.push(' ');
-                emitted += 1;
+                let pad = (next_vis - scroll_x).min(view_width - emitted);
+                for _ in 0..pad {
+                    cur_buf.push(' ');
+                }
+                emitted += pad;
             } else if emitted + w > view_width {
                 // Wide character does not fit at the right edge
                 cur_buf.push(' ');
                 emitted += 1;
                 break 'outer;
             } else {
-                cur_buf.push(c);
+                cur_buf.push(render_c);
                 emitted += w;
             }
 

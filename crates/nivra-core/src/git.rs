@@ -4,6 +4,7 @@ use std::process::Command;
 #[derive(Clone, Debug)]
 pub struct GitEntry {
     pub path: String,
+    pub old_path: Option<String>,
     pub index_status: char,
     pub worktree_status: char,
 }
@@ -128,11 +129,17 @@ impl GitState {
             let Some(x) = chars.next() else { continue };
             let Some(y) = chars.next() else { continue };
             let path = part[3..].to_string();
-            if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-                let _ = parts.next();
-            }
+            let old_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+                parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            } else {
+                None
+            };
             entries.push(GitEntry {
                 path,
+                old_path,
                 index_status: x,
                 worktree_status: y,
             });
@@ -145,20 +152,26 @@ impl GitState {
     }
 
     pub fn toggle_stage(&mut self, entry: &GitEntry) -> Result<String, String> {
-        let (args, msg) = if entry.has_unstaged() || entry.is_untracked() {
-            (
-                vec!["add", "--", entry.path.as_str()],
-                format!("Staged {}", entry.path),
-            )
-        } else {
-            (
-                vec!["restore", "--staged", "--", entry.path.as_str()],
-                format!("Unstaged {}", entry.path),
-            )
-        };
-        run_git(&self.repo_root, &args)?;
+        if entry.has_unstaged() || entry.is_untracked() {
+            run_git(&self.repo_root, &["add", "--", entry.path.as_str()])?;
+            self.refresh();
+            return Ok(format!("Staged {}", entry.path));
+        }
+
+        let mut args = vec!["restore", "--staged", "--", entry.path.as_str()];
+        if let Some(ref old) = entry.old_path {
+            args.push(old.as_str());
+        }
+        if let Err(err) = run_git(&self.repo_root, &args) {
+            // Unborn HEAD (empty repo with no commits yet): unstage via git rm --cached.
+            let mut rm_args = vec!["rm", "--cached", "--", entry.path.as_str()];
+            if let Some(ref old) = entry.old_path {
+                rm_args.push(old.as_str());
+            }
+            run_git(&self.repo_root, &rm_args).map_err(|_| err)?;
+        }
         self.refresh();
-        Ok(msg)
+        Ok(format!("Unstaged {}", entry.path))
     }
 
     pub fn stage_all(&mut self) -> Result<String, String> {
@@ -170,6 +183,19 @@ impl GitState {
     pub fn restore_file(&mut self, entry: &GitEntry) -> Result<String, String> {
         if entry.is_untracked() {
             return Err("Untracked file: delete from Explorer instead".to_string());
+        }
+        if entry.index_status == 'A' && !entry.has_unstaged() {
+            run_git(&self.repo_root, &["rm", "--cached", "--", &entry.path])?;
+            self.refresh();
+            return Ok(format!("Unstaged new file {}", entry.path));
+        }
+        if entry.index_status == 'D' {
+            run_git(
+                &self.repo_root,
+                &["restore", "--source=HEAD", "--staged", "--worktree", "--", &entry.path],
+            )?;
+            self.refresh();
+            return Ok(format!("Restored {}", entry.path));
         }
         run_git(&self.repo_root, &["restore", "--", &entry.path])?;
         self.refresh();
@@ -183,7 +209,8 @@ impl GitState {
         }
         run_git(&self.repo_root, &["commit", "-m", msg])?;
         self.refresh();
-        Ok(format!("Committed: {}", msg))
+        let summary = msg.lines().next().unwrap_or(msg);
+        Ok(format!("Committed: {}", summary))
     }
 }
 

@@ -1,6 +1,9 @@
+use crate::text_input::TextInput;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandId {
     SaveFile,
+    SaveAs,
     SaveAll,
     SwitchTheme,
     ToggleHiddenFiles,
@@ -10,6 +13,9 @@ pub enum CommandId {
     GoToLine,
     RenameSymbol,
     ToggleComment,
+    NextDiagnostic,
+    PrevDiagnostic,
+    JumpBack,
     NewTab,
     CloseTab,
     InstallRustAnalyzer,
@@ -31,12 +37,16 @@ pub struct CommandSpec {
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: CommandId::SaveAll, label: "File: Save All", shortcut: "" },
     CommandSpec { id: CommandId::SaveFile, label: "File: Save", shortcut: "Ctrl+S" },
+    CommandSpec { id: CommandId::SaveAs, label: "File: Save As...", shortcut: "Ctrl+Shift+S" },
     CommandSpec { id: CommandId::SwitchTheme, label: "Preferences: Switch Color Theme", shortcut: "" },
     CommandSpec { id: CommandId::ToggleHiddenFiles, label: "Explorer: Toggle Hidden Files", shortcut: "" },
     CommandSpec { id: CommandId::RefreshExplorer, label: "Explorer: Refresh Tree", shortcut: "" },
     CommandSpec { id: CommandId::ToggleSidebar, label: "View: Toggle Sidebar", shortcut: "Ctrl+B" },
     CommandSpec { id: CommandId::FindInFiles, label: "Search: Find in Files", shortcut: "Ctrl+Shift+F" },
     CommandSpec { id: CommandId::GoToLine, label: "Go: Go to Line...", shortcut: "Ctrl+G" },
+    CommandSpec { id: CommandId::JumpBack, label: "Go: Jump Back", shortcut: "Ctrl+O" },
+    CommandSpec { id: CommandId::NextDiagnostic, label: "Problems: Next Diagnostic", shortcut: "F8" },
+    CommandSpec { id: CommandId::PrevDiagnostic, label: "Problems: Previous Diagnostic", shortcut: "Shift+F8" },
     CommandSpec { id: CommandId::RenameSymbol, label: "Editor: Rename Symbol", shortcut: "F2" },
     CommandSpec { id: CommandId::ToggleComment, label: "Editor: Toggle Line Comment", shortcut: "Ctrl+/" },
     CommandSpec { id: CommandId::NewTab, label: "File: New Tab", shortcut: "Ctrl+N" },
@@ -52,7 +62,7 @@ pub const COMMANDS: &[CommandSpec] = &[
 ];
 
 pub struct CommandPalette {
-    pub query: String,
+    pub query: TextInput,
     pub filtered: Vec<usize>,
     pub selected: usize,
     pub scroll_y: usize,
@@ -61,7 +71,7 @@ pub struct CommandPalette {
 impl CommandPalette {
     pub fn new() -> Self {
         let mut palette = Self {
-            query: String::new(),
+            query: TextInput::new(),
             filtered: Vec::new(),
             selected: 0,
             scroll_y: 0,
@@ -81,15 +91,9 @@ impl CommandPalette {
         }
     }
 
-    pub fn push_char(&mut self, c: char) {
-        self.query.push(c);
+    pub fn insert_str(&mut self, s: &str) {
+        self.query.insert_str(s);
         self.update_filter();
-    }
-
-    pub fn pop_char(&mut self) {
-        if self.query.pop().is_some() {
-            self.update_filter();
-        }
     }
 
     pub fn move_up(&mut self) {
@@ -109,8 +113,8 @@ impl CommandPalette {
         Some(COMMANDS[idx].id)
     }
 
-    fn update_filter(&mut self) {
-        let q = self.query.to_lowercase();
+    pub fn update_filter(&mut self) {
+        let q = self.query.as_str().to_lowercase();
         self.filtered = COMMANDS
             .iter()
             .enumerate()

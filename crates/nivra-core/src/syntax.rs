@@ -47,17 +47,20 @@ impl SyntaxHighlighter {
 
         for line in buffer.lines() {
             let line_str = line.to_string();
-            if line_str.len() > MAX_HIGHLIGHT_LINE_BYTES {
-                let clean = line_str.trim_end_matches(&['\r', '\n'][..]);
-                let spans = if clean.is_empty() {
+            let clean = line_str.trim_end_matches(&['\r', '\n'][..]);
+            let fallback_spans = || {
+                if clean.is_empty() {
                     Vec::new()
                 } else {
                     vec![HighlightSpan {
                         text: clean.to_string(),
                         rgb: FALLBACK_RGB,
                     }]
-                };
-                lines.push(spans);
+                }
+            };
+
+            if line_str.len() > MAX_HIGHLIGHT_LINE_BYTES {
+                lines.push(fallback_spans());
                 continue;
             }
 
@@ -65,18 +68,18 @@ impl SyntaxHighlighter {
                 Ok(ranges) => ranges
                     .into_iter()
                     .filter_map(|(style, text)| {
-                        let clean = text.trim_end_matches(&['\r', '\n'][..]);
-                        if clean.is_empty() {
+                        let clean_seg = text.trim_end_matches(&['\r', '\n'][..]);
+                        if clean_seg.is_empty() {
                             return None;
                         }
                         let fg = style.foreground;
                         Some(HighlightSpan {
-                            text: clean.to_string(),
+                            text: clean_seg.to_string(),
                             rgb: (fg.r, fg.g, fg.b),
                         })
                     })
                     .collect(),
-                Err(_) => Vec::new(),
+                Err(_) => fallback_spans(),
             };
             lines.push(spans);
         }

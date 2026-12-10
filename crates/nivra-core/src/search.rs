@@ -74,14 +74,99 @@ impl SearchState {
     }
 }
 
+/// Build a folded string alongside a map from folded byte offset -> original char index.
+fn build_folded(text: &str, case_sensitive: bool) -> (String, Vec<usize>) {
+    if case_sensitive {
+        let mut map = Vec::with_capacity(text.len() + 1);
+        for (char_idx, c) in text.chars().enumerate() {
+            for _ in 0..c.len_utf8() {
+                map.push(char_idx);
+            }
+        }
+        map.push(text.chars().count());
+        (text.to_string(), map)
+    } else {
+        let mut folded = String::with_capacity(text.len());
+        let mut map = Vec::with_capacity(text.len() + 1);
+        let mut total_chars = 0usize;
+        for (char_idx, c) in text.chars().enumerate() {
+            total_chars = char_idx + 1;
+            for lc in c.to_lowercase() {
+                let mut buf = [0u8; 4];
+                let s = lc.encode_utf8(&mut buf);
+                folded.push_str(s);
+                for _ in 0..s.len() {
+                    map.push(char_idx);
+                }
+            }
+        }
+        map.push(total_chars);
+        (folded, map)
+    }
+}
+
 fn find_in_buffer(buffer: &Rope, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
     if query.is_empty() {
         return Vec::new();
     }
 
-    let query_chars: Vec<char> = query.chars().collect();
-    let q_len = query_chars.len();
-    if q_len == 0 {
+    // Multi-line query: search across the whole buffer text.
+    if query.contains('\n') || query.contains('\r') {
+        let norm_query = query.replace("\r\n", "\n").replace('\r', "\n");
+        let needle = if case_sensitive {
+            norm_query
+        } else {
+            norm_query.to_lowercase()
+        };
+        if needle.is_empty() {
+            return Vec::new();
+        }
+
+        let full = buffer.to_string();
+        let (haystack, byte_to_char) = build_folded(&full, case_sensitive);
+        let mut matches = Vec::new();
+        let mut offset = 0usize;
+        while offset <= haystack.len() {
+            let Some(rel) = haystack[offset..].find(&needle) else {
+                break;
+            };
+            let start_byte = offset + rel;
+            let end_byte = start_byte + needle.len();
+            let start_char = byte_to_char[start_byte];
+            let end_char = byte_to_char[end_byte];
+            let row = buffer.char_to_line(start_char);
+            let line_start = buffer.line_to_char(row);
+            let start_col = start_char - line_start;
+            let line_end_col = buffer
+                .line(row)
+                .to_string()
+                .trim_end_matches(&['\r', '\n'][..])
+                .chars()
+                .count();
+            let end_row = buffer.char_to_line(end_char.saturating_sub(1).max(start_char));
+            let end_col = if end_row == row {
+                end_char - line_start
+            } else {
+                line_end_col
+            };
+            matches.push(SearchMatch {
+                row,
+                start_col,
+                end_col,
+                start_char,
+                end_char,
+            });
+            offset = end_byte.max(start_byte + 1);
+        }
+        return matches;
+    }
+
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+    if needle.is_empty() {
         return Vec::new();
     }
 
@@ -90,36 +175,32 @@ fn find_in_buffer(buffer: &Rope, query: &str, case_sensitive: bool) -> Vec<Searc
     for (row, line) in buffer.lines().enumerate() {
         let line_str = line.to_string();
         let trimmed = line_str.trim_end_matches(&['\r', '\n'][..]);
-        let line_chars: Vec<char> = trimmed.chars().collect();
-        if line_chars.len() < q_len {
+        if trimmed.is_empty() {
             continue;
         }
 
+        let (haystack, byte_to_char) = build_folded(trimmed, case_sensitive);
         let line_start_char = buffer.line_to_char(row);
-        let mut col = 0;
+        let mut offset = 0usize;
 
-        while col + q_len <= line_chars.len() {
-            let is_match = (0..q_len).all(|i| {
-                let lc = line_chars[col + i];
-                if case_sensitive {
-                    lc == query_chars[i]
-                } else {
-                    lc.to_lowercase().eq(query_chars[i].to_lowercase())
-                }
-            });
-
-            if is_match {
+        while offset <= haystack.len() {
+            let Some(rel) = haystack[offset..].find(&needle) else {
+                break;
+            };
+            let start_byte = offset + rel;
+            let end_byte = start_byte + needle.len();
+            let start_col = byte_to_char[start_byte];
+            let end_col = byte_to_char[end_byte];
+            if end_col > start_col {
                 matches.push(SearchMatch {
                     row,
-                    start_col: col,
-                    end_col: col + q_len,
-                    start_char: line_start_char + col,
-                    end_char: line_start_char + col + q_len,
+                    start_col,
+                    end_col,
+                    start_char: line_start_char + start_col,
+                    end_char: line_start_char + end_col,
                 });
-                col += q_len;
-            } else {
-                col += 1;
             }
+            offset = end_byte.max(start_byte + 1);
         }
     }
 

@@ -21,6 +21,8 @@ pub struct Editor {
     pub language: String,
     pub highlighted_lines: Vec<Vec<HighlightSpan>>,
     pub follow_cursor: bool,
+    pub desired_col: Option<usize>,
+    pub line_ending: &'static str,
     history: History,
 }
 
@@ -38,6 +40,8 @@ impl Editor {
             language: "Plain Text".to_string(),
             highlighted_lines: Vec::new(),
             follow_cursor: true,
+            desired_col: None,
+            line_ending: "\n",
             history: History::new(),
         }
     }
@@ -49,6 +53,9 @@ impl Editor {
         } else {
             String::new()
         };
+        if content.contains("\r\n") {
+            editor.line_ending = "\r\n";
+        }
         editor.buffer = Rope::from_str(&content);
         editor.file_path = Some(path);
         editor.refresh_highlights(highlighter);
@@ -63,9 +70,8 @@ impl Editor {
         self.file_path
             .as_ref()
             .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("[No Name]")
-            .to_string()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "[No Name]".to_string())
     }
 
     pub fn save(&mut self) -> io::Result<()> {
@@ -77,6 +83,20 @@ impl Editor {
         Ok(())
     }
 
+    pub fn save_as(&mut self, path: PathBuf, highlighter: &SyntaxHighlighter) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(&path, self.buffer.to_string())?;
+        self.file_path = Some(path);
+        self.history.mark_saved();
+        self.is_dirty = false;
+        self.refresh_highlights(highlighter);
+        Ok(())
+    }
+
     pub fn refresh_highlights(&mut self, highlighter: &SyntaxHighlighter) {
         let (lang, lines) = highlighter.highlight(&self.buffer, self.file_path.as_deref());
         self.language = lang;
@@ -84,6 +104,10 @@ impl Editor {
     }
 
     pub fn adjust_scroll(&mut self, view_height: usize, view_width: usize) {
+        let max_scroll_y = self.buffer.len_lines().saturating_sub(1);
+        if self.scroll_y > max_scroll_y {
+            self.scroll_y = max_scroll_y;
+        }
         if !self.follow_cursor {
             return;
         }
@@ -94,12 +118,6 @@ impl Editor {
             self.scroll_y = self.cursor_row;
         } else if self.cursor_row >= self.scroll_y + view_height {
             self.scroll_y = self.cursor_row - view_height + 1;
-        }
-
-        if self.cursor_col < self.scroll_x {
-            self.scroll_x = self.cursor_col;
-        } else if self.cursor_col >= self.scroll_x + view_width {
-            self.scroll_x = self.cursor_col - view_width + 1;
         }
     }
 
@@ -114,12 +132,17 @@ impl Editor {
             if len > 0 && line.char(len - 1) == '\r' {
                 len -= 1;
             }
+        } else if len > 0 && line.char(len - 1) == '\r' {
+            len -= 1;
         }
         len
     }
 
     pub(super) fn pos_to_char_idx(&self, row: usize, col: usize) -> usize {
-        self.buffer.line_to_char(row) + col
+        let max_row = self.buffer.len_lines().saturating_sub(1);
+        let r = row.min(max_row);
+        let c = col.min(self.line_len(r));
+        self.buffer.line_to_char(r) + c
     }
 
     pub(super) fn cursor_char_idx(&self) -> usize {
@@ -147,9 +170,15 @@ impl Editor {
     }
 
     pub fn select_all(&mut self) {
+        self.follow_cursor = true;
+        self.desired_col = None;
         let last_row = self.buffer.len_lines().saturating_sub(1);
         let last_col = self.line_len(last_row);
-        self.selection_anchor = Some((0, 0));
+        if last_row == 0 && last_col == 0 {
+            self.selection_anchor = None;
+        } else {
+            self.selection_anchor = Some((0, 0));
+        }
         self.cursor_row = last_row;
         self.cursor_col = last_col;
     }
@@ -172,6 +201,8 @@ impl Editor {
     }
 
     pub fn cut(&mut self) -> Option<String> {
+        self.follow_cursor = true;
+        self.desired_col = None;
         if let Some(text) = self.selected_text() {
             self.delete_selection();
             return Some(text);
@@ -188,8 +219,15 @@ impl Editor {
         if text.is_empty() {
             return;
         }
+        self.follow_cursor = true;
+        self.desired_col = None;
+        self.history.begin_group();
         self.delete_selection();
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', self.line_ending);
         self.insert_str(&normalized);
+        self.history.end_group();
     }
 }

@@ -33,20 +33,20 @@ impl LspInstaller {
         self.in_progress.contains(&lang)
     }
 
-    pub fn install(&mut self, lang: LspLanguage) {
+    pub fn install(&mut self, lang: LspLanguage) -> bool {
         if self.in_progress.contains(&lang) {
-            return;
-        }
-
-        if let Some(binary) = find_server_binary(lang) {
-            let _ = self.tx.send(InstallEvent::Finished { lang, binary });
-            return;
+            return false;
         }
 
         self.in_progress.insert(lang);
         let tx = self.tx.clone();
 
         thread::spawn(move || {
+            if let Some(binary) = find_server_binary(lang) {
+                let _ = tx.send(InstallEvent::Finished { lang, binary });
+                return;
+            }
+
             let result = match lang {
                 LspLanguage::Rust => install_rust_analyzer(&tx),
                 LspLanguage::Python => install_pyright(&tx),
@@ -61,6 +61,7 @@ impl LspInstaller {
                 }
             }
         });
+        true
     }
 
     pub fn poll_events(&mut self) -> Vec<InstallEvent> {
@@ -85,11 +86,22 @@ fn send_progress(tx: &Sender<InstallEvent>, lang: LspLanguage, msg: &str) {
     });
 }
 
-fn first_error_line(stderr: &[u8], fallback: &str) -> String {
+fn best_error_line(stderr: &[u8], fallback: &str) -> String {
     let text = String::from_utf8_lossy(stderr);
-    text.lines()
+    let non_empty: Vec<&str> = text
+        .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .filter(|l| !l.is_empty())
+        .collect();
+    non_empty
+        .iter()
+        .rev()
+        .find(|l| {
+            let low = l.to_lowercase();
+            low.contains("error") || low.contains("fatal") || low.contains("failed")
+        })
+        .or_else(|| non_empty.last())
+        .copied()
         .unwrap_or(fallback)
         .to_string()
 }
@@ -111,7 +123,7 @@ fn install_rust_analyzer(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
         } else {
             last_err = Some(format!(
                 "rustup failed: {}",
-                first_error_line(&out.stderr, "unknown error")
+                best_error_line(&out.stderr, "unknown error")
             ));
         }
     }
@@ -132,8 +144,13 @@ fn install_rust_analyzer(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
     let dir = lsp_root_dir().join("rust-analyzer");
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create directory: {}", e))?;
 
-    let gz_path = dir.join("rust-analyzer.gz");
-    let bin_path = dir.join("rust-analyzer");
+    let bin_name = if cfg!(windows) {
+        "rust-analyzer.exe"
+    } else {
+        "rust-analyzer"
+    };
+    let gz_path = dir.join(format!("{}.gz", bin_name));
+    let bin_path = dir.join(bin_name);
     let url = format!(
         "https://github.com/rust-lang/rust-analyzer/releases/latest/download/rust-analyzer-{}.gz",
         target
@@ -141,7 +158,7 @@ fn install_rust_analyzer(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
 
     send_progress(tx, LspLanguage::Rust, "Downloading rust-analyzer release...");
     let dl = Command::new("curl")
-        .args(["-fsSL", "-o"])
+        .args(["-fsSL", "--max-time", "120", "-o"])
         .arg(&gz_path)
         .arg(&url)
         .output()
@@ -151,7 +168,7 @@ fn install_rust_analyzer(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
         let _ = fs::remove_file(&gz_path);
         return Err(format!(
             "Failed to download rust-analyzer: {}",
-            first_error_line(&dl.stderr, "network error")
+            best_error_line(&dl.stderr, "network error")
         ));
     }
 
@@ -166,7 +183,7 @@ fn install_rust_analyzer(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
         let _ = fs::remove_file(&gz_path);
         return Err(format!(
             "Failed to extract rust-analyzer: {}",
-            first_error_line(&unzip.stderr, "extraction error")
+            best_error_line(&unzip.stderr, "extraction error")
         ));
     }
 
@@ -187,6 +204,8 @@ fn rust_analyzer_target() -> Option<&'static str> {
         ("aarch64", "linux") => Some("aarch64-unknown-linux-gnu"),
         ("x86_64", "macos") => Some("x86_64-apple-darwin"),
         ("aarch64", "macos") => Some("aarch64-apple-darwin"),
+        ("x86_64", "windows") => Some("x86_64-pc-windows-msvc"),
+        ("aarch64", "windows") => Some("aarch64-pc-windows-msvc"),
         _ => None,
     }
 }
@@ -219,7 +238,7 @@ fn install_pyright(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
         } else {
             last_err = Some(format!(
                 "npm install failed: {}",
-                first_error_line(&out.stderr, "unknown error")
+                best_error_line(&out.stderr, "unknown error")
             ));
         }
     }
@@ -244,7 +263,7 @@ fn install_pyright(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
         if !create.status.success() {
             return Err(format!(
                 "Failed to create Python venv: {}",
-                first_error_line(&create.stderr, "unknown error")
+                best_error_line(&create.stderr, "unknown error")
             ));
         }
 
@@ -270,7 +289,7 @@ fn install_pyright(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
         } else {
             last_err = Some(format!(
                 "pip install failed: {}",
-                first_error_line(&install.stderr, "unknown error")
+                best_error_line(&install.stderr, "unknown error")
             ));
         }
     }

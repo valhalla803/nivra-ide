@@ -15,7 +15,9 @@ impl App {
                     self.status_message = Some(message);
                 }
                 InstallEvent::Finished { lang, .. } => {
-                    self.status_message = Some(format!("{} ready", lang.server_name()));
+                    self.lsp.clear_missing_cache(lang);
+                    self.noticed_missing_lsp.remove(&lang);
+                    self.status_message = Some(format!("Starting {}...", lang.server_name()));
                     if self.lsp.ensure_server(lang) {
                         self.sync_open_buffers_for(lang);
                     }
@@ -67,6 +69,7 @@ impl App {
                 }
                 LspEvent::Hover { seq, info } => {
                     if seq == self.lsp_req_seq && self.focus == Focus::Editor {
+                        self.hover_scroll = 0;
                         self.hover = info.or_else(|| {
                             self.status_message = Some("No hover info".to_string());
                             None
@@ -125,32 +128,76 @@ impl App {
     }
 
     pub fn diagnostic_at_cursor(&self) -> Option<&Diagnostic> {
+        self.diagnostic_at_cursor_with_index().map(|(d, _, _)| d)
+    }
+
+    pub fn diagnostic_at_cursor_with_index(&self) -> Option<(&Diagnostic, usize, usize)> {
         let editor = self.workspace.active();
         let row = editor.cursor_row;
         let col = editor.cursor_col;
         let diags = self.active_diagnostics();
 
-        diags
+        let on_line: Vec<&Diagnostic> = diags
             .iter()
-            .find(|d| {
-                if row < d.start_line || row > d.end_line {
-                    return false;
-                }
-                if d.start_line == d.end_line {
-                    col >= d.start_col && col <= d.end_col
-                } else if row == d.start_line {
-                    col >= d.start_col
-                } else if row == d.end_line {
-                    col <= d.end_col
-                } else {
-                    true
-                }
-            })
-            .or_else(|| {
-                diags
-                    .iter()
-                    .find(|d| row >= d.start_line && row <= d.end_line)
-            })
+            .filter(|d| row >= d.start_line && row <= d.end_line)
+            .collect();
+        if on_line.is_empty() {
+            return None;
+        }
+        let total = on_line.len();
+        if let Some((idx, d)) = on_line.iter().enumerate().find(|(_, d)| {
+            if d.start_line == d.end_line {
+                col >= d.start_col && col <= d.end_col
+            } else if row == d.start_line {
+                col >= d.start_col
+            } else if row == d.end_line {
+                col <= d.end_col
+            } else {
+                true
+            }
+        }) {
+            return Some((*d, idx + 1, total));
+        }
+        Some((on_line[0], 1, total))
+    }
+
+    pub(super) fn next_diagnostic(&mut self) {
+        let (row, col) = {
+            let e = self.workspace.active();
+            (e.cursor_row, e.cursor_col)
+        };
+        let diags = self.active_diagnostics().to_vec();
+        if diags.is_empty() {
+            self.status_message = Some("No diagnostics in current file".to_string());
+            return;
+        }
+        let next = diags
+            .iter()
+            .find(|d| (d.start_line, d.start_col) > (row, col))
+            .or_else(|| diags.first());
+        if let Some(d) = next {
+            self.workspace.active_mut().jump_to(d.start_line, d.start_col);
+        }
+    }
+
+    pub(super) fn prev_diagnostic(&mut self) {
+        let (row, col) = {
+            let e = self.workspace.active();
+            (e.cursor_row, e.cursor_col)
+        };
+        let diags = self.active_diagnostics().to_vec();
+        if diags.is_empty() {
+            self.status_message = Some("No diagnostics in current file".to_string());
+            return;
+        }
+        let prev = diags
+            .iter()
+            .rev()
+            .find(|d| (d.start_line, d.start_col) < (row, col))
+            .or_else(|| diags.last());
+        if let Some(d) = prev {
+            self.workspace.active_mut().jump_to(d.start_line, d.start_col);
+        }
     }
 
     pub(super) fn mark_lsp_dirty(&mut self) {
@@ -238,7 +285,7 @@ impl App {
                 }
             }
         }
-        merged.sort_by_key(|d| (d.start_line, d.start_col, d.severity));
+        merged.sort_by_key(|d| (d.start_line, d.severity, d.start_col));
         self.diagnostics.insert(path, merged);
     }
 

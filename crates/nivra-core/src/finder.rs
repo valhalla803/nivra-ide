@@ -56,6 +56,11 @@ impl QuickFinder {
         finder
     }
 
+    pub fn set_query(&mut self, query: String) {
+        self.query = query;
+        self.update_matches();
+    }
+
     pub fn push_char(&mut self, c: char) {
         self.query.push(c);
         self.update_matches();
@@ -95,7 +100,7 @@ impl QuickFinder {
         Some(self.entries[m.entry_idx].abs_path.clone())
     }
 
-    fn update_matches(&mut self) {
+    pub fn update_matches(&mut self) {
         self.matches.clear();
 
         if self.query.is_empty() {
@@ -152,34 +157,29 @@ fn collect_files(
                     collect_files(root, &path, depth + 1, visited, out);
                 }
             }
-        } else if let Ok(rel) = path.strip_prefix(root) {
-            out.push(FinderEntry {
-                rel_path: rel.to_string_lossy().to_string(),
-                abs_path: path,
-            });
+        } else {
+            let is_regular = fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false);
+            if !is_regular {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(FinderEntry {
+                    rel_path: rel.to_string_lossy().to_string(),
+                    abs_path: path,
+                });
+            }
         }
     }
 }
 
-fn fuzzy_score(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
-    let q_chars: Vec<char> = query
-        .chars()
-        .map(|c| c.to_lowercase().next().unwrap_or(c))
-        .collect();
-    let c_chars: Vec<char> = candidate.chars().collect();
-
+fn score_slice(q_chars: &[char], c_chars: &[char], offset: usize, file_name_start: usize) -> Option<(i32, Vec<usize>)> {
     let mut indices = Vec::with_capacity(q_chars.len());
     let mut qi = 0;
     let mut score: i32 = 0;
     let mut prev_match: Option<usize> = None;
 
-    // Prefer matches inside the filename over earlier directory segments.
-    let file_name_start = candidate
-        .rfind(['/', '\\'])
-        .map(|pos| candidate[..=pos].chars().count())
-        .unwrap_or(0);
-
-    for (ci, &orig_ch) in c_chars.iter().enumerate() {
+    for (local_i, &orig_ch) in c_chars.iter().enumerate() {
+        let ci = offset + local_i;
         let ch = orig_ch.to_lowercase().next().unwrap_or(orig_ch);
         if qi < q_chars.len() && ch == q_chars[qi] {
             score += 10;
@@ -190,7 +190,7 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
                 }
             }
 
-            if ci == 0 || matches!(c_chars[ci - 1], '/' | '\\' | '_' | '-' | '.') {
+            if local_i == 0 || matches!(c_chars[local_i - 1], '/' | '\\' | '_' | '-' | '.') {
                 score += 12;
             }
 
@@ -205,9 +205,45 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
     }
 
     if qi == q_chars.len() {
-        score -= (c_chars.len() as i32) / 4;
         Some((score, indices))
     } else {
         None
+    }
+}
+
+fn fuzzy_score(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
+    let q_chars: Vec<char> = query
+        .chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
+    let c_chars: Vec<char> = candidate.chars().collect();
+
+    let file_name_start = candidate
+        .rfind(['/', '\\'])
+        .map(|pos| candidate[..=pos].chars().count())
+        .unwrap_or(0);
+
+    // Try matching strictly inside the filename first so ancestor directories don't steal matches.
+    let filename_match = if file_name_start < c_chars.len() {
+        score_slice(&q_chars, &c_chars[file_name_start..], file_name_start, file_name_start)
+            .map(|(s, idx)| (s + 25 - (c_chars.len() as i32) / 4, idx))
+    } else {
+        None
+    };
+
+    let full_match = score_slice(&q_chars, &c_chars, 0, file_name_start)
+        .map(|(s, idx)| (s - (c_chars.len() as i32) / 4, idx));
+
+    match (filename_match, full_match) {
+        (Some(f), Some(full)) => {
+            if f.0 >= full.0 {
+                Some(f)
+            } else {
+                Some(full)
+            }
+        }
+        (Some(f), None) => Some(f),
+        (None, Some(full)) => Some(full),
+        (None, None) => None,
     }
 }

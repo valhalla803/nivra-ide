@@ -1,5 +1,6 @@
 use crate::app::App;
 use crate::commands::COMMANDS;
+use crate::layout::str_display_width;
 use crate::theme;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -29,6 +30,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         width: popup_width,
         height: popup_height,
     };
+    app.layout.palette_popup = popup;
 
     frame.render_widget(Clear, popup);
 
@@ -54,14 +56,16 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         ])
         .split(inner);
 
+    app.layout.palette_list = chunks[2];
+
+    let input_width = chunks[0].width.saturating_sub(3) as usize;
+    let (visible_query, cursor_x_off) = palette.query.visible_slice(input_width.max(1));
+    let pad = input_width.saturating_sub(str_display_width(&visible_query));
+
     let input_line = Line::from(vec![
         Span::styled(" > ", Style::default().fg(t.accent).bg(t.bg_surface)),
         Span::styled(
-            format!(
-                "{:<width$}",
-                palette.query,
-                width = chunks[0].width.saturating_sub(3) as usize
-            ),
+            format!("{}{}", visible_query, " ".repeat(pad)),
             Style::default().fg(t.text_main).bg(t.bg_surface),
         ),
     ]);
@@ -89,8 +93,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             let bg = if is_selected { t.bg_surface } else { t.bg_bar };
             let fg = if is_selected { t.accent } else { t.text_main };
 
-            let shortcut_len = cmd.shortcut.len();
-            let left_len = 2 + cmd.label.len();
+            let shortcut_len = str_display_width(cmd.shortcut);
+            let left_len = 2 + str_display_width(cmd.label);
             let gap = width.saturating_sub(left_len + shortcut_len + 1);
 
             Line::from(vec![
@@ -120,8 +124,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     frame.render_widget(Paragraph::new(lines), chunks[2]);
 
-    let cursor_x = chunks[0].x
-        + 3
-        + (palette.query.chars().count() as u16).min(chunks[0].width.saturating_sub(4));
+    let cursor_x = chunks[0].x + 3 + cursor_x_off;
     frame.set_cursor_position((cursor_x, chunks[0].y));
 }

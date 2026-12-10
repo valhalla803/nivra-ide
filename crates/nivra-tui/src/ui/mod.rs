@@ -3,13 +3,13 @@ mod completion;
 mod editor;
 mod explorer;
 mod finder;
+mod git;
 mod hover;
 mod modal;
 mod palette;
 mod project_search;
 mod status_bar;
 mod terminal;
-mod git;
 
 use crate::app::{App, SidebarTab};
 use ratatui::{
@@ -18,17 +18,21 @@ use ratatui::{
 };
 
 pub fn render(frame: &mut Frame, app: &mut App) {
+    let total_w = frame.area().width;
     let main_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(1)])
         .split(frame.area());
 
-    let (activity_area, sidebar_area, editor_area) = if app.sidebar_visible {
+    let (activity_area, sidebar_area, editor_area) = if app.sidebar_visible && total_w >= 34 {
+        let sidebar_w = (total_w / 4)
+            .clamp(22, 32)
+            .min(total_w.saturating_sub(24));
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Length(4),
-                Constraint::Length(32),
+                Constraint::Length(sidebar_w),
                 Constraint::Min(1),
             ])
             .split(main_layout[0]);
@@ -41,15 +45,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         (cols[0], None, cols[1])
     };
 
+    app.layout = Default::default();
     app.layout.activity_bar = activity_area;
-    app.layout.explorer_tree = Default::default();
-    app.layout.search_list = Default::default();
-    app.layout.explorer_tree = Default::default();
-    app.layout.explorer_btn_new_file = Default::default();
-    app.layout.explorer_btn_new_folder = Default::default();
-    app.layout.explorer_btn_refresh = Default::default();
-    app.layout.terminal_area = Default::default();
-    app.layout.git_list = Default::default();
 
     activity_bar::render(frame, app, activity_area);
 
@@ -78,7 +75,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     completion::render(frame, app);
     hover::render(frame, app);
     status_bar::render(frame, app, main_layout[1]);
-
 
     if app.finder.is_some() {
         finder::render(frame, app);

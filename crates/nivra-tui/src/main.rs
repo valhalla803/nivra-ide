@@ -2,9 +2,10 @@ mod app;
 mod commands;
 mod icons;
 mod layout;
+mod terminal;
+mod text_input;
 mod theme;
 mod ui;
-mod terminal;
 
 use std::time::Duration;
 
@@ -53,7 +54,9 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()>
 
         if event::poll(Duration::from_millis(32))? {
             match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
                     app.handle_key(key);
                 }
                 Event::Paste(text) => {

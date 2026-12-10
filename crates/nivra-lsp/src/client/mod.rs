@@ -251,6 +251,20 @@ impl LspClient {
         let _ = self.send(msg);
     }
 
+    pub fn did_close(&self, path: &Path) {
+        if !self.is_ready() {
+            return;
+        }
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didClose",
+            "params": {
+                "textDocument": { "uri": path_to_uri(path) }
+            }
+        });
+        let _ = self.send(msg);
+    }
+
     pub fn request_diagnostics(&self, path: &Path) {
         if !self.is_ready() || !self.supports_pull.load(Ordering::Acquire) {
             return;

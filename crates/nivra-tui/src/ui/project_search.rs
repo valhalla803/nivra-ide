@@ -1,5 +1,6 @@
 use crate::app::{App, Focus, SidebarTab};
 use crate::icons;
+use crate::layout::str_display_width;
 use crate::theme;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -46,7 +47,11 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(header, chunks[0]);
 
     let input_width = chunks[1].width.saturating_sub(7) as usize;
-    let query_visible: String = app.project_search.query.chars().take(input_width).collect();
+    let (query_visible, cursor_x_off) = app
+        .project_search_input
+        .visible_slice(input_width.max(1));
+    let query_pad = input_width.saturating_sub(str_display_width(&query_visible));
+
     let case_style = if app.project_search.case_sensitive {
         Style::default()
             .bg(t.accent)
@@ -59,17 +64,38 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let input_line = Line::from(vec![
         Span::styled(" › ", Style::default().fg(t.accent).bg(t.bg_surface)),
         Span::styled(
-            format!("{:<width$}", query_visible, width = input_width),
+            format!("{}{}", query_visible, " ".repeat(query_pad)),
             Style::default().fg(t.text_main).bg(t.bg_surface),
         ),
         Span::styled(" Aa ", case_style),
     ]);
     frame.render_widget(Paragraph::new(input_line), chunks[1]);
 
+    // Record clickable hitboxes for search input and Aa toggle
+    let btn_w = 4u16.min(chunks[1].width);
+    app.layout.project_search_input = Rect::new(
+        chunks[1].x,
+        chunks[1].y,
+        chunks[1].width.saturating_sub(btn_w),
+        1,
+    );
+    app.layout.project_search_case_btn = Rect::new(
+        chunks[1].x + chunks[1].width.saturating_sub(btn_w),
+        chunks[1].y,
+        btn_w,
+        1,
+    );
+
     let summary_text = if app.project_search.query.is_empty() {
         " Type to search workspace".to_string()
     } else if app.project_search.results.is_empty() {
         " No results found".to_string()
+    } else if app.project_search.truncated {
+        format!(
+            " {}+ results in {} files (truncated)",
+            app.project_search.results.len(),
+            app.project_search.file_count
+        )
     } else {
         format!(
             " {} results in {} files",
@@ -114,14 +140,17 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         let loc = format!(":{}", m.row + 1);
         let avail_path = width.saturating_sub(4 + loc.len());
         let rel_short: String = m.rel_path.chars().take(avail_path).collect();
-        let path_pad = avail_path.saturating_sub(rel_short.chars().count());
+        let path_pad = avail_path.saturating_sub(str_display_width(&rel_short));
 
         lines.push(Line::from(vec![
             Span::styled(
                 if is_selected { "▎" } else { " " },
                 Style::default().fg(t.accent).bg(bg),
             ),
-            Span::styled(format!(" {} ", glyph), Style::default().fg(glyph_color).bg(bg)),
+            Span::styled(
+                format!(" {} ", glyph),
+                Style::default().fg(glyph_color).bg(bg),
+            ),
             Span::styled(
                 rel_short,
                 Style::default()
@@ -163,7 +192,11 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             preview_spans.push(Span::styled(chunk, style));
         }
 
-        let preview_pad = preview_avail.saturating_sub(preview_chars.len());
+        let preview_w: usize = preview_chars
+            .iter()
+            .map(|&c| crate::layout::char_display_width(c))
+            .sum();
+        let preview_pad = preview_avail.saturating_sub(preview_w);
         if preview_pad > 0 {
             preview_spans.push(Span::styled(" ".repeat(preview_pad), Style::default().bg(bg)));
         }
@@ -172,21 +205,8 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
     frame.render_widget(Paragraph::new(lines), list_area);
 
-    if is_focused
-        && app.finder.is_none()
-        && app.prompt.is_none()
-        && app.search.is_none()
-        && app.palette.is_none()
-        && app.modal.is_none()
-    {
-        let cursor_x = chunks[1].x
-            + 3
-            + (app
-                .project_search
-                .query
-                .chars()
-                .count()
-                .min(input_width.saturating_sub(1))) as u16;
+    if is_focused && !app.has_overlay() && app.search.is_none() {
+        let cursor_x = chunks[1].x + 3 + cursor_x_off;
         let cursor_y = chunks[1].y;
         frame.set_cursor_position((cursor_x, cursor_y));
     }

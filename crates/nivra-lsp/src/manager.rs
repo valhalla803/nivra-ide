@@ -5,11 +5,15 @@ use crate::types::LspEvent;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+const MISSING_BINARY_TTL: Duration = Duration::from_secs(30);
 
 pub struct LspManager {
     root_dir: PathBuf,
     clients: HashMap<LspLanguage, LspClient>,
     versions: HashMap<PathBuf, i32>,
+    missing_checked: HashMap<LspLanguage, Instant>,
     tx: Sender<LspEvent>,
     rx: Receiver<LspEvent>,
 }
@@ -21,9 +25,14 @@ impl LspManager {
             root_dir,
             clients: HashMap::new(),
             versions: HashMap::new(),
+            missing_checked: HashMap::new(),
             tx,
             rx,
         }
+    }
+
+    pub fn clear_missing_cache(&mut self, lang: LspLanguage) {
+        self.missing_checked.remove(&lang);
     }
 
     pub fn ensure_server(&mut self, lang: LspLanguage) -> bool {
@@ -36,9 +45,18 @@ impl LspManager {
             self.versions
                 .retain(|path, _| LspLanguage::from_path(path) != Some(lang));
         }
+
+        if let Some(checked_at) = self.missing_checked.get(&lang) {
+            if checked_at.elapsed() < MISSING_BINARY_TTL {
+                return false;
+            }
+        }
+
         let Some(binary) = find_server_binary(lang) else {
+            self.missing_checked.insert(lang, Instant::now());
             return false;
         };
+        self.missing_checked.remove(&lang);
 
         match LspClient::spawn(lang, &binary, &self.root_dir, self.tx.clone()) {
             Ok(client) => {
@@ -106,6 +124,9 @@ impl LspManager {
         let Some(lang) = LspLanguage::from_path(path) else {
             return;
         };
+        if !self.ensure_server(lang) {
+            return;
+        }
         if let Some(client) = self.clients.get(&lang) {
             if client.is_ready() {
                 let key = canonical_key(path);
@@ -115,6 +136,21 @@ impl LspManager {
                 }
                 client.did_save(path, text);
                 client.request_diagnostics(path);
+            }
+        }
+    }
+
+    pub fn close_document(&mut self, path: &Path) {
+        let key = canonical_key(path);
+        let was_open = self.versions.remove(&key).is_some();
+        let Some(lang) = LspLanguage::from_path(path) else {
+            return;
+        };
+        if was_open {
+            if let Some(client) = self.clients.get(&lang) {
+                if client.is_ready() {
+                    client.did_close(path);
+                }
             }
         }
     }

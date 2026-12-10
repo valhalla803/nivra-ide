@@ -17,6 +17,7 @@ pub struct FileExplorer {
     pub nodes: Vec<TreeNode>,
     pub selected: usize,
     pub scroll_y: usize,
+    pub follow_selected: bool,
     pub visible: bool,
     pub show_hidden: bool,
     expanded: HashSet<PathBuf>,
@@ -30,6 +31,7 @@ impl FileExplorer {
             nodes: Vec::new(),
             selected: 0,
             scroll_y: 0,
+            follow_selected: true,
             visible: true,
             show_hidden: true,
             expanded: HashSet::new(),
@@ -43,13 +45,17 @@ impl FileExplorer {
         self.nodes.clear();
         self.collect_dir(&self.root.clone(), 0)?;
 
+        let mut restored = false;
         if let Some(path) = prev_path {
             if let Some(idx) = self.nodes.iter().position(|n| n.path == path) {
                 self.selected = idx;
-                return Ok(());
+                restored = true;
             }
         }
-        self.selected = self.selected.min(self.nodes.len().saturating_sub(1));
+        if !restored {
+            self.selected = self.selected.min(self.nodes.len().saturating_sub(1));
+        }
+        self.scroll_y = self.scroll_y.min(self.nodes.len().saturating_sub(1));
         Ok(())
     }
 
@@ -131,6 +137,7 @@ impl FileExplorer {
 
         fs::File::create(&full_path)?;
         self.rebuild()?;
+        self.select_path(&full_path);
         Ok(full_path)
     }
 
@@ -149,6 +156,7 @@ impl FileExplorer {
         fs::create_dir_all(&full_path)?;
         self.expand_ancestors(&full_path);
         self.rebuild()?;
+        self.select_path(&full_path);
         Ok(full_path)
     }
 
@@ -166,16 +174,19 @@ impl FileExplorer {
     fn select_path(&mut self, path: &Path) {
         if let Some(idx) = self.nodes.iter().position(|n| n.path == path) {
             self.selected = idx;
+            self.follow_selected = true;
         }
     }
 
     pub fn move_up(&mut self) {
+        self.follow_selected = true;
         if self.selected > 0 {
             self.selected -= 1;
         }
     }
 
     pub fn move_down(&mut self) {
+        self.follow_selected = true;
         if self.selected + 1 < self.nodes.len() {
             self.selected += 1;
         }
@@ -183,6 +194,13 @@ impl FileExplorer {
 
     pub fn adjust_scroll(&mut self, view_height: usize) {
         if view_height == 0 {
+            return;
+        }
+        let max_scroll = self.nodes.len().saturating_sub(1);
+        if self.scroll_y > max_scroll {
+            self.scroll_y = max_scroll;
+        }
+        if !self.follow_selected {
             return;
         }
         if self.selected < self.scroll_y {
@@ -211,6 +229,7 @@ impl FileExplorer {
     }
 
     pub fn expand_selected(&mut self) -> io::Result<()> {
+        self.follow_selected = true;
         if let Some(node) = self.nodes.get(self.selected).cloned() {
             if node.is_dir && !node.is_expanded {
                 self.expanded.insert(node.path);
@@ -221,6 +240,7 @@ impl FileExplorer {
     }
 
     pub fn collapse_or_parent(&mut self) -> io::Result<()> {
+        self.follow_selected = true;
         let Some(node) = self.nodes.get(self.selected).cloned() else {
             return Ok(());
         };
@@ -271,12 +291,7 @@ impl FileExplorer {
             return Ok((node.path, new_path));
         }
 
-        let is_case_only_rename = node
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|old| old.eq_ignore_ascii_case(trimmed));
-        if new_path.exists() && !is_case_only_rename {
+        if new_path.exists() && !is_same_filesystem_entry(&node.path, &new_path) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Target already exists",
@@ -332,16 +347,36 @@ impl FileExplorer {
     pub fn select_index(&mut self, idx: usize) {
         if idx < self.nodes.len() {
             self.selected = idx;
+            self.follow_selected = true;
         }
     }
 
     pub fn scroll_lines(&mut self, delta: isize) {
+        self.follow_selected = false;
         let max_scroll = self.nodes.len().saturating_sub(1);
         if delta < 0 {
             self.scroll_y = self.scroll_y.saturating_sub(delta.unsigned_abs());
         } else {
             self.scroll_y = (self.scroll_y + delta as usize).min(max_scroll);
         }
+    }
+}
+
+fn is_same_filesystem_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+            return ca == cb;
+        }
+        false
     }
 }
 

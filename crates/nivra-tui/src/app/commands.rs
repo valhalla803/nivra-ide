@@ -1,27 +1,46 @@
-use super::{App, Focus, InputModal, ModalKind};
+use super::{apply_text_input_key, App, Focus, InputModal, ModalKind, TextInputAction};
 use crate::commands::CommandId;
+use crate::text_input::TextInput;
 use crate::theme;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use nivra_lsp::LspLanguage;
+use std::path::PathBuf;
 
 impl App {
     pub(super) fn open_goto_line(&mut self) {
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.modal = Some(InputModal {
             kind: ModalKind::GoToLine,
-            input: String::new(),
+            input: TextInput::new(),
+            error: None,
+        });
+    }
+
+    pub(super) fn open_save_as(&mut self) {
+        self.set_focus(Focus::Editor);
+        let initial = self
+            .workspace
+            .active()
+            .file_path
+            .as_ref()
+            .and_then(|p| p.strip_prefix(&self.explorer.root).ok().or(Some(p.as_path())))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.modal = Some(InputModal {
+            kind: ModalKind::SaveAs,
+            input: TextInput::with_text(initial),
             error: None,
         });
     }
 
     pub(super) fn open_rename_symbol(&mut self) {
         if let Some(word) = self.workspace.active().word_under_cursor() {
-            self.focus = Focus::Editor;
+            self.set_focus(Focus::Editor);
             self.modal = Some(InputModal {
                 kind: ModalKind::RenameSymbol {
                     old_word: word.clone(),
                 },
-                input: word,
+                input: TextInput::with_text(word),
                 error: None,
             });
         } else {
@@ -42,11 +61,6 @@ impl App {
                     p.move_down();
                 }
             }
-            KeyCode::Backspace => {
-                if let Some(p) = self.palette.as_mut() {
-                    p.pop_char();
-                }
-            }
             KeyCode::Enter => {
                 let cmd = self.palette.as_ref().and_then(|p| p.selected_command());
                 self.palette = None;
@@ -54,36 +68,64 @@ impl App {
                     self.execute_command(id);
                 }
             }
-            KeyCode::Char(c) if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
-                if let Some(p) = self.palette.as_mut() {
-                    p.push_char(c);
+            _ => {
+                let action = if let Some(p) = self.palette.as_mut() {
+                    apply_text_input_key(&mut p.query, key)
+                } else {
+                    TextInputAction::Ignored
+                };
+                match action {
+                    TextInputAction::Changed => {
+                        if let Some(p) = self.palette.as_mut() {
+                            p.update_filter();
+                        }
+                    }
+                    TextInputAction::RequestCopy(text) => self.set_clipboard(text),
+                    TextInputAction::RequestCut(text) => {
+                        self.set_clipboard(text);
+                        if let Some(p) = self.palette.as_mut() {
+                            p.update_filter();
+                        }
+                    }
+                    TextInputAction::RequestPaste => {
+                        let clip = self.get_clipboard();
+                        if let Some(p) = self.palette.as_mut() {
+                            p.insert_str(&clip);
+                        }
+                    }
+                    TextInputAction::Moved | TextInputAction::Ignored => {}
                 }
             }
-            _ => {}
         }
     }
 
-    fn execute_command(&mut self, cmd: CommandId) {
+    pub(super) fn execute_command(&mut self, cmd: CommandId) {
         match cmd {
-            CommandId::SaveFile => {
-                if self.workspace.active_mut().save().is_ok() {
-                    self.status_message = Some("Saved".to_string());
-                    let editor = self.workspace.active();
-                    if let Some(ref path) = editor.file_path {
-                        self.lsp.save_document(path, &editor.buffer.to_string());
-                    }
-                    self.refresh_git();
-                }
-            }
+            CommandId::SaveFile => self.save_active_file(),
+            CommandId::SaveAs => self.open_save_as(),
             CommandId::SaveAll => {
-                if self.workspace.save_all().is_ok() {
-                    self.status_message = Some("Saved all files".to_string());
-                    for buf in &self.workspace.buffers {
-                        if let Some(ref path) = buf.file_path {
-                            self.lsp.save_document(path, &buf.buffer.to_string());
-                        }
+                self.flush_lsp_changes();
+                let (saved, untitled, errors) = self.workspace.save_all_detailed();
+                for buf in &self.workspace.buffers {
+                    if let Some(ref path) = buf.file_path {
+                        self.lsp.save_document(path, &buf.buffer.to_string());
                     }
-                    self.refresh_git();
+                }
+                self.refresh_git();
+                if !errors.is_empty() {
+                    self.status_message = Some(format!(
+                        "Saved {} files ({} failed: {})",
+                        saved,
+                        errors.len(),
+                        errors[0]
+                    ));
+                } else if untitled > 0 {
+                    self.status_message = Some(format!(
+                        "Saved {} files ({} untitled skipped — use Ctrl+Shift+S)",
+                        saved, untitled
+                    ));
+                } else {
+                    self.status_message = Some(format!("Saved all files ({})", saved));
                 }
             }
             CommandId::SwitchTheme => {
@@ -106,32 +148,46 @@ impl App {
             }
             CommandId::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;
-                if !self.sidebar_visible {
-                    self.focus = Focus::Editor;
+                if !self.sidebar_visible && self.focus == Focus::Sidebar {
+                    self.set_focus(Focus::Editor);
                 }
             }
             CommandId::FindInFiles => self.open_project_search(),
             CommandId::GoToLine => self.open_goto_line(),
+            CommandId::JumpBack => {
+                if !self.jump_back_definition() {
+                    self.status_message = Some("No previous navigation location".to_string());
+                }
+            }
+            CommandId::NextDiagnostic => self.next_diagnostic(),
+            CommandId::PrevDiagnostic => self.prev_diagnostic(),
             CommandId::RenameSymbol => self.open_rename_symbol(),
             CommandId::ToggleComment => self.edit_active(|e| e.toggle_comment()),
             CommandId::NewTab => {
                 self.flush_lsp_changes();
                 self.workspace.new_tab();
-                self.focus = Focus::Editor;
+                self.set_focus(Focus::Editor);
                 self.on_active_tab_changed();
             }
             CommandId::CloseTab => {
-                self.flush_lsp_changes();
-                self.workspace.close_active_tab();
-                self.on_active_tab_changed();
+                let idx = self.workspace.active;
+                self.request_close_tab(idx);
             }
             CommandId::InstallRustAnalyzer => {
-                self.status_message = Some("Starting rust-analyzer setup...".to_string());
-                self.installer.install(LspLanguage::Rust);
+                if self.installer.install(LspLanguage::Rust) {
+                    self.status_message = Some("Starting rust-analyzer setup...".to_string());
+                } else {
+                    self.status_message =
+                        Some("rust-analyzer installation already in progress".to_string());
+                }
             }
             CommandId::InstallPyright => {
-                self.status_message = Some("Starting pyright setup...".to_string());
-                self.installer.install(LspLanguage::Python);
+                if self.installer.install(LspLanguage::Python) {
+                    self.status_message = Some("Starting pyright setup...".to_string());
+                } else {
+                    self.status_message =
+                        Some("pyright installation already in progress".to_string());
+                }
             }
             CommandId::NewFile => self.open_new_file_prompt(),
             CommandId::NewFolder => self.open_new_folder_prompt(),
@@ -143,20 +199,60 @@ impl App {
     }
 
     pub(super) fn handle_modal_key(&mut self, key: KeyEvent) {
+        let kind = match self.modal.as_ref() {
+            Some(m) => m.kind.clone(),
+            None => return,
+        };
+
+        // Confirmation modals (ConfirmQuit, ConfirmCloseTab)
+        match kind {
+            ModalKind::ConfirmQuit => {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        self.modal = None;
+                        self.should_quit = true;
+                    }
+                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                        let (_, untitled, errors) = self.workspace.save_all_detailed();
+                        self.modal = None;
+                        if errors.is_empty() && untitled == 0 {
+                            self.should_quit = true;
+                        } else {
+                            self.status_message = Some(
+                                "Some files could not be saved (untitled or error)".to_string(),
+                            );
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        self.modal = None;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            ModalKind::ConfirmCloseTab { idx } => {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        self.modal = None;
+                        self.force_close_tab(idx);
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        self.modal = None;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            _ => {}
+        }
+
         match key.code {
             KeyCode::Esc => self.modal = None,
-            KeyCode::Backspace => {
-                if let Some(m) = self.modal.as_mut() {
-                    m.input.pop();
-                    m.error = None;
-                }
-            }
             KeyCode::Enter => {
                 let Some(modal) = self.modal.as_ref() else {
                     return;
                 };
-                let kind = modal.kind.clone();
-                let input = modal.input.trim().to_string();
+                let input = modal.input.as_str().trim().to_string();
 
                 match kind {
                     ModalKind::GoToLine => match input.parse::<usize>() {
@@ -189,15 +285,67 @@ impl App {
                             old_word, input, replaced
                         ));
                     }
+                    ModalKind::SaveAs => {
+                        if input.is_empty() {
+                            if let Some(m) = self.modal.as_mut() {
+                                m.error = Some("Enter a file path".to_string());
+                            }
+                            return;
+                        }
+                        let raw = PathBuf::from(&input);
+                        let target = if raw.is_absolute() {
+                            raw
+                        } else {
+                            self.explorer.root.join(raw)
+                        };
+                        match self.workspace.save_active_as(target) {
+                            Ok(()) => {
+                                self.modal = None;
+                                let _ = self.explorer.rebuild();
+                                self.refresh_git();
+                                self.check_lsp_for_active_file();
+                                self.sync_active_to_lsp();
+                                self.status_message = Some("Saved".to_string());
+                            }
+                            Err(err) => {
+                                if let Some(m) = self.modal.as_mut() {
+                                    m.error = Some(err.to_string());
+                                }
+                            }
+                        }
+                    }
+                    ModalKind::ConfirmQuit | ModalKind::ConfirmCloseTab { .. } => {}
                 }
             }
-            KeyCode::Char(c) if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
-                if let Some(m) = self.modal.as_mut() {
-                    m.input.push(c);
-                    m.error = None;
+            _ => {
+                let action = if let Some(m) = self.modal.as_mut() {
+                    apply_text_input_key(&mut m.input, key)
+                } else {
+                    TextInputAction::Ignored
+                };
+                match action {
+                    TextInputAction::Changed => {
+                        if let Some(m) = self.modal.as_mut() {
+                            m.error = None;
+                        }
+                    }
+                    TextInputAction::RequestCopy(text) => self.set_clipboard(text),
+                    TextInputAction::RequestCut(text) => {
+                        self.set_clipboard(text);
+                        if let Some(m) = self.modal.as_mut() {
+                            m.error = None;
+                        }
+                    }
+                    TextInputAction::RequestPaste => {
+                        let clip = self.get_clipboard();
+                        if let Some(m) = self.modal.as_mut() {
+                            m.input.insert_str(&clip);
+                            m.error = None;
+                        }
+                    }
+                    TextInputAction::Moved | TextInputAction::Ignored => {}
                 }
             }
-            _ => {}
         }
     }
 }

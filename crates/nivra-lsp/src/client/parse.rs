@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 const MAX_COMPLETION_ITEMS: usize = 2000;
+const MAX_HOVER_LINES: usize = 60;
 
 pub(super) fn parse_completions(result: &Value) -> Vec<CompletionItem> {
     let raw_items = if let Some(arr) = result.as_array() {
@@ -102,11 +103,9 @@ fn strip_snippet_markers(input: &str) -> String {
                 }
                 Some('{') => {
                     chars.next();
-                    // Skip tabstop index digits.
                     while matches!(chars.peek(), Some('0'..='9')) {
                         chars.next();
                     }
-                    // Preserve placeholder default text inside `${1:default}`.
                     let keep_body = if chars.peek() == Some(&':') {
                         chars.next();
                         true
@@ -189,9 +188,10 @@ pub(super) fn parse_diagnostic_items(raw_items: &[Value]) -> Vec<Diagnostic> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .lines()
-            .next()
-            .unwrap_or("")
-            .to_string();
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
         let source = item
             .get("source")
             .and_then(Value::as_str)
@@ -208,7 +208,7 @@ pub(super) fn parse_diagnostic_items(raw_items: &[Value]) -> Vec<Diagnostic> {
         });
     }
 
-    items.sort_by_key(|d| (d.start_line, d.start_col, d.severity));
+    items.sort_by_key(|d| (d.start_line, d.severity, d.start_col));
     items
 }
 
@@ -250,14 +250,32 @@ pub(super) fn parse_hover(result: &Value, line: usize, col: usize) -> Option<Hov
     }
     let contents_val = result.get("contents")?;
     let raw = extract_hover_text(contents_val);
-    let clean: String = raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("```"))
-        .take(10)
-        .collect::<Vec<_>>()
-        .join("\n");
 
+    let mut clean_lines: Vec<String> = Vec::new();
+    let mut prev_blank = true;
+    for l in raw.lines() {
+        let trimmed = l.trim();
+        if trimmed.starts_with("```") {
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !prev_blank {
+                clean_lines.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+        clean_lines.push(trimmed.to_string());
+        prev_blank = false;
+        if clean_lines.len() >= MAX_HOVER_LINES {
+            break;
+        }
+    }
+    while clean_lines.last().is_some_and(|l| l.is_empty()) {
+        clean_lines.pop();
+    }
+
+    let clean = clean_lines.join("\n");
     if clean.is_empty() {
         None
     } else {
@@ -284,7 +302,7 @@ fn extract_hover_text(val: &Value) -> String {
             .map(extract_hover_text)
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n\n");
     }
     String::new()
 }

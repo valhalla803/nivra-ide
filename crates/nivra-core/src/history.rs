@@ -21,6 +21,7 @@ pub struct History {
     max_entries: usize,
     next_group: u64,
     active_group: Option<u64>,
+    group_depth: usize,
 }
 
 impl History {
@@ -32,10 +33,12 @@ impl History {
             max_entries: 2000,
             next_group: 1,
             active_group: None,
+            group_depth: 0,
         }
     }
 
     pub fn begin_group(&mut self) {
+        self.group_depth += 1;
         if self.active_group.is_none() {
             let id = self.next_group;
             self.next_group = self.next_group.wrapping_add(1).max(1);
@@ -44,7 +47,14 @@ impl History {
     }
 
     pub fn end_group(&mut self) {
-        self.active_group = None;
+        if self.group_depth > 0 {
+            self.group_depth -= 1;
+            if self.group_depth == 0 {
+                self.active_group = None;
+            }
+        } else {
+            self.active_group = None;
+        }
     }
 
     pub fn push(&mut self, mut op: EditOp) {
@@ -67,8 +77,18 @@ impl History {
         }
 
         if self.undo_stack.len() >= self.max_entries {
-            self.undo_stack.remove(0);
-            self.saved_depth = self.saved_depth.and_then(|d| d.checked_sub(1));
+            let oldest_group = self.undo_stack[0].group;
+            while self
+                .undo_stack
+                .first()
+                .is_some_and(|first| first.group == oldest_group)
+            {
+                self.undo_stack.remove(0);
+                self.saved_depth = self.saved_depth.and_then(|d| d.checked_sub(1));
+                if oldest_group == 0 {
+                    break;
+                }
+            }
         }
 
         self.undo_stack.push(op);

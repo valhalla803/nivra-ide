@@ -1,5 +1,6 @@
-use crate::app::{App, Focus, PromptKind, SidebarTab};
+use crate::app::{App, ExplorerPrompt, Focus, PromptKind, SidebarTab};
 use crate::icons;
+use crate::layout::str_display_width;
 use crate::theme;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -43,22 +44,55 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         .unwrap_or("WORKSPACE")
         .to_uppercase();
 
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            format!(" {} ", icons::chevron(true)),
-            Style::default().fg(if is_focused { t.accent } else { t.text_muted }),
-        ),
-        Span::styled(
-            root_name,
-            Style::default()
-                .fg(t.text_main)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]))
-    .style(Style::default().bg(t.bg_bar));
-    frame.render_widget(header, chunks[0]);
+    // Header bar with clickable action buttons (+F, +D, ↻) on the right
+    let header_area = chunks[0];
+    let buttons_w: u16 = 9; // "+F +D ↻ "
+    if header_area.width > buttons_w + 4 {
+        let title_budget = (header_area.width - buttons_w).saturating_sub(3) as usize;
+        let short_root: String = root_name.chars().take(title_budget).collect();
+        let pad = title_budget.saturating_sub(str_display_width(&short_root));
 
-    if let Some(prompt) = &app.prompt {
+        let header = Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!(" {} ", icons::chevron(true)),
+                Style::default().fg(if is_focused { t.accent } else { t.text_muted }),
+            ),
+            Span::styled(
+                short_root,
+                Style::default()
+                    .fg(t.text_main)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" ".repeat(pad)),
+            Span::styled("+F ", Style::default().fg(t.text_muted)),
+            Span::styled("+D ", Style::default().fg(t.text_muted)),
+            Span::styled("↻ ", Style::default().fg(t.text_muted)),
+        ]))
+        .style(Style::default().bg(t.bg_bar));
+        frame.render_widget(header, header_area);
+
+        let bx = header_area.x + header_area.width - buttons_w;
+        app.layout.explorer_btn_new_file = Rect::new(bx, header_area.y, 3, 1);
+        app.layout.explorer_btn_new_folder = Rect::new(bx + 3, header_area.y, 3, 1);
+        app.layout.explorer_btn_refresh = Rect::new(bx + 6, header_area.y, 3, 1);
+    } else {
+        let header = Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!(" {} ", icons::chevron(true)),
+                Style::default().fg(if is_focused { t.accent } else { t.text_muted }),
+            ),
+            Span::styled(
+                root_name,
+                Style::default()
+                    .fg(t.text_main)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]))
+        .style(Style::default().bg(t.bg_bar));
+        frame.render_widget(header, header_area);
+    }
+
+    if let Some(prompt) = app.prompt.as_mut() {
         render_prompt(frame, prompt, chunks[1]);
     }
 
@@ -143,10 +177,10 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
             let available = width.saturating_sub(used_cols);
             let label: String = node.name.chars().take(available).collect();
-            let label_len = label.chars().count();
+            let label_w = str_display_width(&label);
             spans.push(Span::styled(label, name_style));
 
-            let pad = available.saturating_sub(label_len);
+            let pad = available.saturating_sub(label_w);
             if pad > 0 {
                 spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
             }
@@ -158,12 +192,16 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(Paragraph::new(lines), tree_area);
 }
 
-fn render_prompt(frame: &mut Frame, prompt: &crate::app::ExplorerPrompt, area: Rect) {
+fn render_prompt(frame: &mut Frame, prompt: &mut ExplorerPrompt, area: Rect) {
     let t = theme::current();
     let danger = Color::Rgb(243, 139, 168);
 
     if let PromptKind::DeleteConfirm { name, is_dir } = &prompt.kind {
-        let label = if *is_dir { "Delete Folder" } else { "Delete File" };
+        let label = if *is_dir {
+            "Delete Folder"
+        } else {
+            "Delete File"
+        };
         let mut lines = vec![
             Line::from(vec![
                 Span::styled(
@@ -196,6 +234,10 @@ fn render_prompt(frame: &mut Frame, prompt: &crate::app::ExplorerPrompt, area: R
         PromptKind::DeleteConfirm { .. } => unreachable!(),
     };
 
+    let input_width = area.width.saturating_sub(3) as usize;
+    let (visible, cursor_x_off) = prompt.input.visible_slice(input_width.max(1));
+    let pad = input_width.saturating_sub(str_display_width(&visible));
+
     let mut lines = vec![
         Line::from(Span::styled(
             format!(" {} {}", icon, title),
@@ -204,11 +246,7 @@ fn render_prompt(frame: &mut Frame, prompt: &crate::app::ExplorerPrompt, area: R
         Line::from(vec![
             Span::styled(" › ", Style::default().fg(t.accent).bg(t.bg_surface)),
             Span::styled(
-                format!(
-                    "{:<width$}",
-                    prompt.input,
-                    width = area.width.saturating_sub(3) as usize
-                ),
+                format!("{}{}", visible, " ".repeat(pad)),
                 Style::default().fg(t.text_main).bg(t.bg_surface),
             ),
         ]),
@@ -223,8 +261,7 @@ fn render_prompt(frame: &mut Frame, prompt: &crate::app::ExplorerPrompt, area: R
 
     frame.render_widget(Paragraph::new(lines), area);
 
-    let cursor_x =
-        area.x + 3 + (prompt.input.chars().count() as u16).min(area.width.saturating_sub(4));
+    let cursor_x = area.x + 3 + cursor_x_off;
     let cursor_y = area.y + 1;
     frame.set_cursor_position((cursor_x, cursor_y));
 }
