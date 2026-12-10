@@ -34,6 +34,8 @@ pub struct UiLayout {
     pub hover_popup: Rect,
     pub palette_popup: Rect,
     pub palette_list: Rect,
+    pub lsp_manager_popup: Rect,
+    pub lsp_manager_list: Rect,
     pub finder_popup: Rect,
     pub finder_list: Rect,
     pub modal_popup: Rect,

@@ -3,7 +3,7 @@ use crate::commands::CommandId;
 use crate::text_input::TextInput;
 use crate::theme;
 use crossterm::event::{KeyCode, KeyEvent};
-use nivra_lsp::LspLanguage;
+use nivra_lsp::find_spec_by_id;
 use std::path::PathBuf;
 
 impl App {
@@ -181,20 +181,16 @@ impl App {
                 let idx = self.workspace.active;
                 self.request_close_tab(idx);
             }
+            CommandId::OpenLspManager => self.open_lsp_manager(),
+            CommandId::EditLspConfig => self.open_custom_lsp_config(),
             CommandId::InstallRustAnalyzer => {
-                if self.installer.install(LspLanguage::Rust) {
-                    self.status_message = Some("Starting rust-analyzer setup...".to_string());
-                } else {
-                    self.status_message =
-                        Some("rust-analyzer installation already in progress".to_string());
+                if let Some(spec) = find_spec_by_id("rust") {
+                    self.install_lsp_server(spec);
                 }
             }
             CommandId::InstallPyright => {
-                if self.installer.install(LspLanguage::Python) {
-                    self.status_message = Some("Starting pyright setup...".to_string());
-                } else {
-                    self.status_message =
-                        Some("pyright installation already in progress".to_string());
+                if let Some(spec) = find_spec_by_id("python") {
+                    self.install_lsp_server(spec);
                 }
             }
             CommandId::NewFile => self.open_new_file_prompt(),

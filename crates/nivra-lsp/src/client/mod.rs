@@ -4,7 +4,7 @@ mod parse;
 use dispatch::handle_incoming;
 
 use crate::protocol::{normalize_abs_path, path_to_uri, read_message, write_message};
-use crate::registry::LspLanguage;
+use crate::registry::LspServerSpec;
 use crate::types::LspEvent;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -36,19 +36,20 @@ pub struct LspClient {
 
 impl LspClient {
     pub fn spawn(
-        lang: LspLanguage,
+        spec: &LspServerSpec,
         binary: &Path,
         root_dir: &Path,
         event_tx: Sender<LspEvent>,
     ) -> Result<Self, String> {
+        let server_id = spec.id.clone();
         let mut child = Command::new(binary)
-            .args(lang.server_args())
+            .args(&spec.args)
             .current_dir(root_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("Failed to spawn {}: {}", lang.server_name(), e))?;
+            .map_err(|e| format!("Failed to spawn {}: {}", spec.server, e))?;
 
         let mut stdin = child
             .stdin
@@ -90,7 +91,7 @@ impl LspClient {
                 match read_message(&mut reader) {
                     Ok(Some(msg)) => {
                         handle_incoming(
-                            lang,
+                            &server_id,
                             &msg,
                             &reader_tx,
                             &reader_ready,
@@ -104,7 +105,7 @@ impl LspClient {
                     Err(err) => {
                         if !reader_shutting_down.load(Ordering::Acquire) {
                             let _ = event_tx.send(LspEvent::ServerError {
-                                lang,
+                                id: server_id.clone(),
                                 message: format!("protocol error: {}", err),
                             });
                         }
@@ -119,7 +120,7 @@ impl LspClient {
             }
             if !reader_shutting_down.load(Ordering::Acquire) {
                 let _ = event_tx.send(LspEvent::ServerError {
-                    lang,
+                    id: server_id,
                     message: "server exited unexpectedly".to_string(),
                 });
             }
@@ -199,7 +200,7 @@ impl LspClient {
         self.send(req)
     }
 
-    pub fn did_open(&self, path: &Path, lang: LspLanguage, version: i32, text: &str) {
+    pub fn did_open(&self, path: &Path, spec: &LspServerSpec, version: i32, text: &str) {
         if !self.is_ready() {
             return;
         }
@@ -209,7 +210,7 @@ impl LspClient {
             "params": {
                 "textDocument": {
                     "uri": path_to_uri(path),
-                    "languageId": lang.language_id(),
+                    "languageId": spec.language_id_for_path(path),
                     "version": version,
                     "text": text
                 }

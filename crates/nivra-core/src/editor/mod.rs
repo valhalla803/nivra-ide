@@ -1,3 +1,4 @@
+mod editing_ops;
 mod edits;
 mod navigation;
 mod transforms;

@@ -1,4 +1,3 @@
-use crate::registry::LspLanguage;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,12 +90,12 @@ pub struct HoverInfo {
 
 #[derive(Clone, Debug)]
 pub enum LspEvent {
-    ServerStarted { lang: LspLanguage },
-    ServerError { lang: LspLanguage, message: String },
-    Progress { lang: LspLanguage, message: Option<String> },
+    ServerStarted { id: String },
+    ServerError { id: String, message: String },
+    Progress { id: String, message: Option<String> },
     Diagnostics { path: PathBuf, items: Vec<Diagnostic> },
     PullDiagnostics { path: PathBuf, items: Vec<Diagnostic> },
-    DiagnosticRefresh { lang: LspLanguage },
+    DiagnosticRefresh { id: String },
     Completions { path: PathBuf, seq: u64, items: Vec<CompletionItem> },
     Definition { seq: u64, target: Option<LocationTarget> },
     Hover { seq: u64, info: Option<HoverInfo> },

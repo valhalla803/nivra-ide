@@ -5,6 +5,7 @@ mod explorer;
 mod finder;
 mod git;
 mod hover;
+mod lsp_manager;
 mod modal;
 mod palette;
 mod project_search;
@@ -81,6 +82,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
     if app.palette.is_some() {
         palette::render(frame, app);
+    }
+    if app.lsp_manager.is_some() {
+        lsp_manager::render(frame, app);
     }
     if app.modal.is_some() {
         modal::render(frame, app);

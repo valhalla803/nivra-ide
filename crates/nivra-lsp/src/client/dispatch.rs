@@ -3,7 +3,6 @@ use super::parse::{
     parse_publish_diagnostics,
 };
 use super::PendingRequest;
-use crate::registry::LspLanguage;
 use crate::types::LspEvent;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -13,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_incoming(
-    lang: LspLanguage,
+    server_id: &str,
     msg: &Value,
     writer_tx: &Sender<Value>,
     ready: &Arc<AtomicBool>,
@@ -24,7 +23,7 @@ pub(super) fn handle_incoming(
 ) {
     if msg.get("method").is_none() {
         handle_response(
-            lang,
+            server_id,
             msg,
             writer_tx,
             ready,
@@ -62,7 +61,9 @@ pub(super) fn handle_incoming(
         let _ = writer_tx.send(reply);
 
         if method == "workspace/diagnostic/refresh" {
-            let _ = event_tx.send(LspEvent::DiagnosticRefresh { lang });
+            let _ = event_tx.send(LspEvent::DiagnosticRefresh {
+                id: server_id.to_string(),
+            });
         }
         return;
     }
@@ -75,14 +76,14 @@ pub(super) fn handle_incoming(
                 }
             }
         }
-        "$/progress" => handle_progress(lang, msg, event_tx),
+        "$/progress" => handle_progress(server_id, msg, event_tx),
         _ => {}
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_response(
-    lang: LspLanguage,
+    server_id: &str,
     msg: &Value,
     writer_tx: &Sender<Value>,
     ready: &Arc<AtomicBool>,
@@ -109,7 +110,9 @@ fn handle_response(
             });
             let _ = writer_tx.send(initialized);
             ready.store(true, Ordering::Release);
-            let _ = event_tx.send(LspEvent::ServerStarted { lang });
+            let _ = event_tx.send(LspEvent::ServerStarted {
+                id: server_id.to_string(),
+            });
         } else if let Some(err) = msg.get("error") {
             let err_msg = err
                 .get("message")
@@ -119,7 +122,7 @@ fn handle_response(
             ready.store(false, Ordering::Release);
             alive.store(false, Ordering::Release);
             let _ = event_tx.send(LspEvent::ServerError {
-                lang,
+                id: server_id.to_string(),
                 message: err_msg,
             });
         }
@@ -153,7 +156,7 @@ fn handle_response(
     }
 }
 
-fn handle_progress(lang: LspLanguage, msg: &Value, event_tx: &Sender<LspEvent>) {
+fn handle_progress(server_id: &str, msg: &Value, event_tx: &Sender<LspEvent>) {
     let Some(value) = msg.pointer("/params/value") else {
         return;
     };
@@ -170,17 +173,19 @@ fn handle_progress(lang: LspLanguage, msg: &Value, event_tx: &Sender<LspEvent>) 
             };
             if !text.is_empty() {
                 let _ = event_tx.send(LspEvent::Progress {
-                    lang,
+                    id: server_id.to_string(),
                     message: Some(text),
                 });
             }
         }
         "end" => {
             let _ = event_tx.send(LspEvent::Progress {
-                lang,
+                id: server_id.to_string(),
                 message: None,
             });
-            let _ = event_tx.send(LspEvent::DiagnosticRefresh { lang });
+            let _ = event_tx.send(LspEvent::DiagnosticRefresh {
+                id: server_id.to_string(),
+            });
         }
         _ => {}
     }

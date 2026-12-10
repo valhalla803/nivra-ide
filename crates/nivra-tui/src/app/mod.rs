@@ -1,24 +1,31 @@
 mod clipboard;
 mod commands;
 mod completion;
+mod diagnostics;
+mod editor_input;
 mod explorer;
 mod git;
 mod input;
 mod lsp;
+mod lsp_manager;
 mod mouse;
+mod mouse_panels;
 mod search;
+mod text_input_keys;
 
 pub use completion::CompletionPopup;
+pub use lsp_manager::LspManagerPopup;
+use text_input_keys::{apply_text_input_key, TextInputAction};
+
 use crate::commands::CommandPalette;
 use crate::layout::UiLayout;
 use crate::terminal::EmbeddedTerminal;
 use crate::text_input::TextInput;
 use arboard::Clipboard;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nivra_core::git::GitState;
 use nivra_core::{Editor, FileExplorer, ProjectSearch, QuickFinder, SearchState, Workspace};
 use nivra_lsp::protocol::normalize_abs_path;
-use nivra_lsp::{Diagnostic, HoverInfo, LocationTarget, LspInstaller, LspLanguage, LspManager};
+use nivra_lsp::{custom_config_path, reload_registry, Diagnostic, HoverInfo, LocationTarget, LspInstaller, LspManager};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
@@ -81,112 +88,6 @@ pub struct InputModal {
     pub error: Option<String>,
 }
 
-pub(super) enum TextInputAction {
-    Ignored,
-    Moved,
-    Changed,
-    RequestCopy(String),
-    RequestCut(String),
-    RequestPaste,
-}
-
-pub(super) fn apply_text_input_key(input: &mut TextInput, key: KeyEvent) -> TextInputAction {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-
-    match key.code {
-        KeyCode::Char('c') | KeyCode::Char('C') if ctrl => {
-            TextInputAction::RequestCopy(input.text.clone())
-        }
-        KeyCode::Char('x') | KeyCode::Char('X') if ctrl => {
-            let text = input.text.clone();
-            input.clear();
-            TextInputAction::RequestCut(text)
-        }
-        KeyCode::Char('v') | KeyCode::Char('V') if ctrl => TextInputAction::RequestPaste,
-        KeyCode::Char('u') | KeyCode::Char('U') if ctrl => {
-            if !input.is_empty() {
-                input.clear();
-                TextInputAction::Changed
-            } else {
-                TextInputAction::Moved
-            }
-        }
-        KeyCode::Char('w') | KeyCode::Char('W') if ctrl => {
-            if input.delete_word_backward() {
-                TextInputAction::Changed
-            } else {
-                TextInputAction::Moved
-            }
-        }
-        KeyCode::Char('a') | KeyCode::Char('A') if ctrl => {
-            input.move_home();
-            TextInputAction::Moved
-        }
-        KeyCode::Char('e') | KeyCode::Char('E') if ctrl => {
-            input.move_end();
-            TextInputAction::Moved
-        }
-        KeyCode::Backspace if ctrl || alt => {
-            if input.delete_word_backward() {
-                TextInputAction::Changed
-            } else {
-                TextInputAction::Moved
-            }
-        }
-        KeyCode::Delete if ctrl || alt => {
-            if input.delete_word_forward() {
-                TextInputAction::Changed
-            } else {
-                TextInputAction::Moved
-            }
-        }
-        KeyCode::Backspace => {
-            if input.backspace() {
-                TextInputAction::Changed
-            } else {
-                TextInputAction::Moved
-            }
-        }
-        KeyCode::Delete => {
-            if input.delete_forward() {
-                TextInputAction::Changed
-            } else {
-                TextInputAction::Moved
-            }
-        }
-        KeyCode::Left if ctrl || alt => {
-            input.move_word_left();
-            TextInputAction::Moved
-        }
-        KeyCode::Right if ctrl || alt => {
-            input.move_word_right();
-            TextInputAction::Moved
-        }
-        KeyCode::Left => {
-            input.move_left();
-            TextInputAction::Moved
-        }
-        KeyCode::Right => {
-            input.move_right();
-            TextInputAction::Moved
-        }
-        KeyCode::Home => {
-            input.move_home();
-            TextInputAction::Moved
-        }
-        KeyCode::End => {
-            input.move_end();
-            TextInputAction::Moved
-        }
-        KeyCode::Char(c) if !ctrl && !alt => {
-            input.insert_char(c);
-            TextInputAction::Changed
-        }
-        _ => TextInputAction::Ignored,
-    }
-}
-
 pub struct App {
     pub workspace: Workspace,
     pub explorer: FileExplorer,
@@ -200,6 +101,7 @@ pub struct App {
     pub finder_input: TextInput,
     pub search: Option<SearchBar>,
     pub palette: Option<CommandPalette>,
+    pub lsp_manager: Option<LspManagerPopup>,
     pub modal: Option<InputModal>,
     pub layout: UiLayout,
     pub status_message: Option<String>,
@@ -231,7 +133,7 @@ pub struct App {
     last_git_click_time: Option<Instant>,
     last_git_click_idx: Option<usize>,
     installer: LspInstaller,
-    noticed_missing_lsp: HashSet<LspLanguage>,
+    noticed_missing_lsp: HashSet<String>,
     lsp: LspManager,
     lsp_dirty_since: Option<Instant>,
     lsp_dirty_path: Option<PathBuf>,
@@ -263,6 +165,7 @@ impl App {
             finder_input: TextInput::new(),
             search: None,
             palette: None,
+            lsp_manager: None,
             modal: None,
             layout: UiLayout::default(),
             status_message: None,
@@ -313,9 +216,14 @@ impl App {
 
     pub fn has_overlay(&self) -> bool {
         self.palette.is_some()
+            || self.lsp_manager.is_some()
             || self.modal.is_some()
             || self.finder.is_some()
             || self.prompt.is_some()
+    }
+
+    pub fn is_lsp_installing(&self, id: &str) -> bool {
+        self.installer.is_installing(id)
     }
 
     pub(super) fn invalidate_lsp_requests(&mut self) {
@@ -372,9 +280,23 @@ impl App {
         match self.workspace.active_mut().save() {
             Ok(()) => {
                 self.status_message = Some("Saved".to_string());
-                let editor = self.workspace.active();
-                if let Some(ref path) = editor.file_path {
-                    self.lsp.save_document(path, &editor.buffer.to_string());
+                let saved_path = self.workspace.active().file_path.clone();
+                if let Some(ref path) = saved_path {
+                    let text = self.workspace.active().buffer.to_string();
+                    self.lsp.save_document(path, &text);
+                    if normalize_abs_path(path) == normalize_abs_path(&custom_config_path()) {
+                        match reload_registry() {
+                            Ok(n) => {
+                                self.lsp.clear_all_missing_cache();
+                                self.noticed_missing_lsp.clear();
+                                self.status_message =
+                                    Some(format!("Saved & reloaded {} LSP servers", n));
+                            }
+                            Err(err) => {
+                                self.status_message = Some(format!("lsp.json error: {}", err));
+                            }
+                        }
+                    }
                 }
                 self.refresh_git();
             }
