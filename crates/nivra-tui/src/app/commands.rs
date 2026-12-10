@@ -72,6 +72,7 @@ impl App {
                     if let Some(ref path) = editor.file_path {
                         self.lsp.save_document(path, &editor.buffer.to_string());
                     }
+                    self.refresh_git();
                 }
             }
             CommandId::SaveAll => {
@@ -82,6 +83,7 @@ impl App {
                             self.lsp.save_document(path, &buf.buffer.to_string());
                         }
                     }
+                    self.refresh_git();
                 }
             }
             CommandId::SwitchTheme => {
@@ -113,10 +115,16 @@ impl App {
             CommandId::RenameSymbol => self.open_rename_symbol(),
             CommandId::ToggleComment => self.edit_active(|e| e.toggle_comment()),
             CommandId::NewTab => {
+                self.flush_lsp_changes();
                 self.workspace.new_tab();
                 self.focus = Focus::Editor;
+                self.on_active_tab_changed();
             }
-            CommandId::CloseTab => self.workspace.close_active_tab(),
+            CommandId::CloseTab => {
+                self.flush_lsp_changes();
+                self.workspace.close_active_tab();
+                self.on_active_tab_changed();
+            }
             CommandId::InstallRustAnalyzer => {
                 self.status_message = Some("Starting rust-analyzer setup...".to_string());
                 self.installer.install(LspLanguage::Rust);

@@ -50,6 +50,7 @@ impl Editor {
         }
 
         self.selection_anchor = None;
+        self.history.begin_group();
 
         for row in (start_row..=end_row).rev() {
             let line = self.buffer.line(row).to_string();
@@ -88,6 +89,8 @@ impl Editor {
                 self.insert_raw(&text, (old_pos.0, new_col));
             }
         }
+
+        self.history.end_group();
     }
 
     fn line_text_clean(&self, row: usize) -> String {
@@ -117,10 +120,12 @@ impl Editor {
             replacement.push('\n');
         }
 
+        self.history.begin_group();
         self.remove_range(start_char, end_char, (start_row, 0));
         self.cursor_row = start_row;
         self.cursor_col = 0;
         self.insert_raw(&replacement, target_cursor);
+        self.history.end_group();
     }
 
     pub fn move_lines_up(&mut self) {
@@ -257,6 +262,7 @@ impl Editor {
 
         let saved_cursor = (self.cursor_row, self.cursor_col);
         self.selection_anchor = None;
+        self.history.begin_group();
 
         for (start, end) in ranges.into_iter().rev() {
             let pos = self.char_idx_to_pos(start);
@@ -267,6 +273,7 @@ impl Editor {
             }
         }
 
+        self.history.end_group();
         self.jump_to(saved_cursor.0, saved_cursor.1);
         count
     }

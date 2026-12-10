@@ -1,5 +1,5 @@
 use super::{App, Focus, SidebarTab};
-use crate::layout::rect_contains;
+use crate::layout::{line_char_col_at_visual, rect_contains};
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 impl App {
@@ -19,12 +19,11 @@ impl App {
 
                 if rect_contains(self.layout.activity_bar, col, row) {
                     let rel_y = row.saturating_sub(self.layout.activity_bar.y);
-                    let clicked_tab = if rel_y <= 2 {
-                        Some(SidebarTab::Explorer)
-                    } else if rel_y <= 4 {
-                        Some(SidebarTab::Search)
-                    } else {
-                        None
+                    let clicked_tab = match rel_y {
+                        0..=1 => Some(SidebarTab::Explorer),
+                        2..=3 => Some(SidebarTab::Search),
+                        4..=5 => Some(SidebarTab::Git),
+                        _ => None,
                     };
                     if let Some(tab) = clicked_tab {
                         if self.sidebar_visible && self.sidebar_tab == tab {
@@ -34,6 +33,9 @@ impl App {
                             self.sidebar_visible = true;
                             self.sidebar_tab = tab;
                             self.focus = Focus::Sidebar;
+                            if tab == SidebarTab::Git {
+                                self.refresh_git();
+                            }
                         }
                     }
                     return;
@@ -42,14 +44,14 @@ impl App {
                 if rect_contains(self.layout.tab_bar, col, row) {
                     for hit in self.layout.tabs.clone() {
                         if col >= hit.start_x && col < hit.end_x {
+                            self.flush_lsp_changes();
                             if col == hit.close_x {
                                 self.workspace.close_tab(hit.idx);
                             } else {
                                 self.workspace.select_tab(hit.idx);
                                 self.focus = Focus::Editor;
                             }
-                            self.hover = None;
-                            self.refresh_search();
+                            self.on_active_tab_changed();
                             return;
                         }
                     }
@@ -101,6 +103,24 @@ impl App {
                     return;
                 }
 
+                if self.sidebar_visible
+                    && self.sidebar_tab == SidebarTab::Git
+                    && rect_contains(self.layout.git_list, col, row)
+                {
+                    let idx = self.git_scroll_y
+                        + row.saturating_sub(self.layout.git_list.y) as usize;
+                    if idx < self.git.entries.len() {
+                        self.focus = Focus::Sidebar;
+                        self.git_editing_commit = false;
+                        self.git_selected = idx;
+                        let full = self.git.full_path(&self.git.entries[idx].path);
+                        if full.exists() {
+                            self.open_file_in_workspace(full);
+                        }
+                    }
+                    return;
+                }
+
                 if self.terminal_visible {
                     let term = self.layout.terminal_area;
                     if term.height > 0
@@ -125,8 +145,13 @@ impl App {
                     let rect = self.layout.editor_text;
                     let editor = self.workspace.active_mut();
                     let target_row = editor.scroll_y + row.saturating_sub(rect.y) as usize;
-                    let target_col = editor.scroll_x
+                    let target_visual = editor.scroll_x
                         + col.saturating_sub(rect.x + self.layout.gutter_width) as usize;
+                    let target_col = editor
+                        .buffer
+                        .get_line(target_row)
+                        .map(|l| line_char_col_at_visual(&l.to_string(), target_visual))
+                        .unwrap_or(0);
                     editor.set_cursor_from_click(target_row, target_col, shift);
                 }
             }
@@ -134,10 +159,9 @@ impl App {
                 if rect_contains(self.layout.tab_bar, col, row) {
                     for hit in self.layout.tabs.clone() {
                         if col >= hit.start_x && col < hit.end_x {
+                            self.flush_lsp_changes();
                             self.workspace.close_tab(hit.idx);
-                            self.hover = None;
-                            self.completion = None;
-                            self.refresh_search();
+                            self.on_active_tab_changed();
                             return;
                         }
                     }
@@ -156,8 +180,13 @@ impl App {
                     let editor = self.workspace.active_mut();
                     let clamped_y = row.clamp(rect.y, rect.y + rect.height.saturating_sub(1));
                     let target_row = editor.scroll_y + clamped_y.saturating_sub(rect.y) as usize;
-                    let target_col = editor.scroll_x
+                    let target_visual = editor.scroll_x
                         + col.saturating_sub(rect.x + self.layout.gutter_width) as usize;
+                    let target_col = editor
+                        .buffer
+                        .get_line(target_row)
+                        .map(|l| line_char_col_at_visual(&l.to_string(), target_visual))
+                        .unwrap_or(0);
                     editor.set_cursor_from_click(target_row, target_col, true);
                 }
             }
@@ -176,6 +205,11 @@ impl App {
                     && rect_contains(self.layout.search_list, col, row)
                 {
                     self.project_search.move_up();
+                } else if self.sidebar_visible
+                    && self.sidebar_tab == SidebarTab::Git
+                    && rect_contains(self.layout.git_list, col, row)
+                {
+                    self.git_selected = self.git_selected.saturating_sub(1);
                 } else if rect_contains(self.layout.editor_text, col, row) {
                     self.workspace.active_mut().scroll_lines(-3);
                 }
@@ -191,6 +225,13 @@ impl App {
                     && rect_contains(self.layout.search_list, col, row)
                 {
                     self.project_search.move_down();
+                } else if self.sidebar_visible
+                    && self.sidebar_tab == SidebarTab::Git
+                    && rect_contains(self.layout.git_list, col, row)
+                {
+                    if self.git_selected + 1 < self.git.entries.len() {
+                        self.git_selected += 1;
+                    }
                 } else if rect_contains(self.layout.editor_text, col, row) {
                     self.workspace.active_mut().scroll_lines(3);
                 }

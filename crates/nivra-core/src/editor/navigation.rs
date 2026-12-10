@@ -71,6 +71,7 @@ impl Editor {
     }
 
     pub fn jump_to(&mut self, row: usize, col: usize) {
+        self.follow_cursor = true;
         self.selection_anchor = None;
         self.cursor_row = row.min(self.buffer.len_lines().saturating_sub(1));
         self.cursor_col = col.min(self.line_len(self.cursor_row));

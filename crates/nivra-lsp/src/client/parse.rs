@@ -5,6 +5,8 @@ use crate::types::{
 use serde_json::Value;
 use std::path::PathBuf;
 
+const MAX_COMPLETION_ITEMS: usize = 2000;
+
 pub(super) fn parse_completions(result: &Value) -> Vec<CompletionItem> {
     let raw_items = if let Some(arr) = result.as_array() {
         arr
@@ -14,11 +16,18 @@ pub(super) fn parse_completions(result: &Value) -> Vec<CompletionItem> {
         return Vec::new();
     };
 
-    let mut out = Vec::with_capacity(raw_items.len().min(100));
-    for item in raw_items.iter().take(100) {
+    let mut out = Vec::with_capacity(raw_items.len().min(MAX_COMPLETION_ITEMS));
+    for item in raw_items.iter().take(MAX_COMPLETION_ITEMS) {
         let Some(label) = item.get("label").and_then(Value::as_str) else {
             continue;
         };
+
+        let is_snippet = item
+            .get("insertTextFormat")
+            .and_then(Value::as_u64)
+            == Some(2);
+
+        let replace_range = parse_text_edit_range(item.get("textEdit"));
 
         let raw_insert = item
             .pointer("/textEdit/newText")
@@ -26,7 +35,11 @@ pub(super) fn parse_completions(result: &Value) -> Vec<CompletionItem> {
             .or_else(|| item.get("insertText").and_then(Value::as_str))
             .unwrap_or(label);
 
-        let insert_text = strip_snippet_markers(raw_insert);
+        let insert_text = if is_snippet {
+            strip_snippet_markers(raw_insert)
+        } else {
+            raw_insert.to_string()
+        };
         let filter_text = item
             .get("filterText")
             .and_then(Value::as_str)
@@ -49,15 +62,36 @@ pub(super) fn parse_completions(result: &Value) -> Vec<CompletionItem> {
             filter_text,
             detail,
             kind,
+            replace_range,
         });
     }
     out
+}
+
+fn parse_text_edit_range(text_edit: Option<&Value>) -> Option<(usize, usize, usize, usize)> {
+    let edit = text_edit?;
+    let range = edit.get("range").or_else(|| edit.get("replace"))?;
+    let sl = range.pointer("/start/line").and_then(Value::as_u64)? as usize;
+    let sc = range.pointer("/start/character").and_then(Value::as_u64)? as usize;
+    let el = range.pointer("/end/line").and_then(Value::as_u64)? as usize;
+    let ec = range.pointer("/end/character").and_then(Value::as_u64)? as usize;
+    Some((sl, sc, el, ec))
 }
 
 fn strip_snippet_markers(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(&next) = chars.peek() {
+                if matches!(next, '$' | '}' | '\\') {
+                    out.push(chars.next().unwrap());
+                    continue;
+                }
+            }
+            out.push(c);
+            continue;
+        }
         if c == '$' {
             match chars.peek() {
                 Some('0'..='9') => {
@@ -68,16 +102,47 @@ fn strip_snippet_markers(input: &str) -> String {
                 }
                 Some('{') => {
                     chars.next();
+                    // Skip tabstop index digits.
+                    while matches!(chars.peek(), Some('0'..='9')) {
+                        chars.next();
+                    }
+                    // Preserve placeholder default text inside `${1:default}`.
+                    let keep_body = if chars.peek() == Some(&':') {
+                        chars.next();
+                        true
+                    } else {
+                        false
+                    };
                     let mut depth = 1usize;
+                    let mut body = String::new();
                     while let Some(ch) = chars.next() {
+                        if ch == '\\' {
+                            if let Some(escaped) = chars.next() {
+                                if keep_body {
+                                    body.push(escaped);
+                                }
+                            }
+                            continue;
+                        }
                         if ch == '{' {
                             depth += 1;
+                            if keep_body {
+                                body.push(ch);
+                            }
                         } else if ch == '}' {
                             depth -= 1;
                             if depth == 0 {
                                 break;
                             }
+                            if keep_body {
+                                body.push(ch);
+                            }
+                        } else if keep_body {
+                            body.push(ch);
                         }
+                    }
+                    if keep_body {
+                        out.push_str(&strip_snippet_markers(&body));
                     }
                     continue;
                 }

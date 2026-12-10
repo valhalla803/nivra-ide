@@ -1,7 +1,8 @@
 use super::{App, Focus};
+use nivra_lsp::protocol::{char_col_to_utf16, normalize_abs_path, utf16_col_to_char};
 use nivra_lsp::{
-    find_server_binary, Diagnostic, DiagnosticSeverity, InstallEvent, LocationTarget,
-    LspEvent, LspLanguage,
+    find_server_binary, Diagnostic, DiagnosticSeverity, InstallEvent, LocationTarget, LspEvent,
+    LspLanguage,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -42,11 +43,13 @@ impl App {
                     };
                 }
                 LspEvent::Diagnostics { path, items } => {
-                    self.pushed_diagnostics.insert(path.clone(), items);
+                    let converted = self.convert_diagnostics_utf16_to_char(&path, items);
+                    self.pushed_diagnostics.insert(path.clone(), converted);
                     self.rebuild_diagnostics(path);
                 }
                 LspEvent::PullDiagnostics { path, items } => {
-                    self.pulled_diagnostics.insert(path.clone(), items);
+                    let converted = self.convert_diagnostics_utf16_to_char(&path, items);
+                    self.pulled_diagnostics.insert(path.clone(), converted);
                     self.rebuild_diagnostics(path);
                 }
                 LspEvent::DiagnosticRefresh { lang } => {
@@ -76,11 +79,7 @@ impl App {
 
         if let Some(since) = self.lsp_dirty_since {
             if since.elapsed() >= Duration::from_millis(200) {
-                self.lsp_dirty_since = None;
-                let editor = self.workspace.active();
-                if let Some(ref path) = editor.file_path {
-                    self.lsp.change_document(path, &editor.buffer.to_string());
-                }
+                self.flush_lsp_changes();
             }
         }
 
@@ -108,7 +107,7 @@ impl App {
         let Some(ref path) = self.workspace.active().file_path else {
             return &[];
         };
-        let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let key = normalize_abs_path(path);
         self.diagnostics.get(&key).map(Vec::as_slice).unwrap_or(&[])
     }
 
@@ -134,16 +133,33 @@ impl App {
         diags
             .iter()
             .find(|d| {
-                row >= d.start_line
-                    && row <= d.end_line
-                    && col >= d.start_col
-                    && col <= d.end_col
+                if row < d.start_line || row > d.end_line {
+                    return false;
+                }
+                if d.start_line == d.end_line {
+                    col >= d.start_col && col <= d.end_col
+                } else if row == d.start_line {
+                    col >= d.start_col
+                } else if row == d.end_line {
+                    col <= d.end_col
+                } else {
+                    true
+                }
             })
-            .or_else(|| diags.iter().find(|d| d.start_line == row))
+            .or_else(|| {
+                diags
+                    .iter()
+                    .find(|d| row >= d.start_line && row <= d.end_line)
+            })
     }
 
     pub(super) fn mark_lsp_dirty(&mut self) {
+        let active_path = self.workspace.active().file_path.clone();
+        if self.lsp_dirty_path.is_some() && self.lsp_dirty_path != active_path {
+            self.flush_lsp_changes();
+        }
         self.lsp_dirty_since = Some(Instant::now());
+        self.lsp_dirty_path = active_path;
     }
 
     pub fn check_lsp_for_active_file(&mut self) {
@@ -176,6 +192,35 @@ impl App {
         }
     }
 
+    fn convert_diagnostics_utf16_to_char(
+        &self,
+        path: &PathBuf,
+        mut items: Vec<Diagnostic>,
+    ) -> Vec<Diagnostic> {
+        let target = normalize_abs_path(path);
+        let Some(buf) = self.workspace.buffers.iter().find(|b| {
+            b.file_path
+                .as_ref()
+                .is_some_and(|p| normalize_abs_path(p) == target)
+        }) else {
+            return items;
+        };
+
+        for d in &mut items {
+            if d.start_line < buf.buffer.len_lines() {
+                let line = buf.buffer.line(d.start_line).to_string();
+                let clean = line.trim_end_matches(&['\r', '\n'][..]);
+                d.start_col = utf16_col_to_char(clean, d.start_col);
+            }
+            if d.end_line < buf.buffer.len_lines() {
+                let line = buf.buffer.line(d.end_line).to_string();
+                let clean = line.trim_end_matches(&['\r', '\n'][..]);
+                d.end_col = utf16_col_to_char(clean, d.end_col);
+            }
+        }
+        items
+    }
+
     fn rebuild_diagnostics(&mut self, path: PathBuf) {
         let mut merged = Vec::new();
         if let Some(items) = self.pushed_diagnostics.get(&path) {
@@ -199,36 +244,63 @@ impl App {
 
     pub(super) fn flush_lsp_changes(&mut self) {
         if self.lsp_dirty_since.take().is_some() {
+            let dirty_path = self.lsp_dirty_path.take();
+            if let Some(target_path) = dirty_path {
+                let target_norm = normalize_abs_path(&target_path);
+                if let Some(buf) = self.workspace.buffers.iter().find(|b| {
+                    b.file_path
+                        .as_ref()
+                        .is_some_and(|p| normalize_abs_path(p) == target_norm)
+                }) {
+                    self.lsp
+                        .change_document(&target_path, &buf.buffer.to_string());
+                    return;
+                }
+            }
             let editor = self.workspace.active();
             if let Some(ref path) = editor.file_path {
                 self.lsp.change_document(path, &editor.buffer.to_string());
             }
+        } else {
+            self.lsp_dirty_path = None;
+        }
+    }
+
+    pub(super) fn active_utf16_col(&self) -> usize {
+        let editor = self.workspace.active();
+        if editor.cursor_row < editor.buffer.len_lines() {
+            let line = editor.buffer.line(editor.cursor_row).to_string();
+            let clean = line.trim_end_matches(&['\r', '\n'][..]);
+            char_col_to_utf16(clean, editor.cursor_col)
+        } else {
+            editor.cursor_col
         }
     }
 
     pub(super) fn trigger_definition(&mut self) {
         self.flush_lsp_changes();
+        let utf16_col = self.active_utf16_col();
         let editor = self.workspace.active();
         let Some(ref path) = editor.file_path else {
             return;
         };
         let row = editor.cursor_row;
-        let col = editor.cursor_col;
         self.lsp_req_seq = self.lsp_req_seq.wrapping_add(1);
         self.lsp
-            .request_definition(path, row, col, self.lsp_req_seq);
+            .request_definition(path, row, utf16_col, self.lsp_req_seq);
     }
 
     pub(super) fn trigger_hover(&mut self) {
         self.flush_lsp_changes();
+        let utf16_col = self.active_utf16_col();
         let editor = self.workspace.active();
         let Some(ref path) = editor.file_path else {
             return;
         };
         let row = editor.cursor_row;
-        let col = editor.cursor_col;
         self.lsp_req_seq = self.lsp_req_seq.wrapping_add(1);
-        self.lsp.request_hover(path, row, col, self.lsp_req_seq);
+        self.lsp
+            .request_hover(path, row, utf16_col, self.lsp_req_seq);
     }
 
     fn jump_to_definition(&mut self, target: LocationTarget) {
@@ -241,38 +313,41 @@ impl App {
             });
         }
 
-        let target_canon = target
-            .path
-            .canonicalize()
-            .unwrap_or_else(|_| target.path.clone());
+        let target_canon = normalize_abs_path(&target.path);
         let same_file = self
             .workspace
             .active()
             .file_path
             .as_ref()
-            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .map(|p| normalize_abs_path(p))
             .is_some_and(|p| p == target_canon);
 
         if !same_file {
             self.open_file_in_workspace(target.path);
         }
-        self.workspace.active_mut().jump_to(target.line, target.col);
+
+        let active = self.workspace.active_mut();
+        let char_col = if target.line < active.buffer.len_lines() {
+            let line = active.buffer.line(target.line).to_string();
+            let clean = line.trim_end_matches(&['\r', '\n'][..]);
+            utf16_col_to_char(clean, target.col)
+        } else {
+            target.col
+        };
+        active.jump_to(target.line, char_col);
     }
 
     pub(super) fn jump_back_definition(&mut self) -> bool {
         let Some(prev) = self.nav_history.pop() else {
             return false;
         };
-        let prev_canon = prev
-            .path
-            .canonicalize()
-            .unwrap_or_else(|_| prev.path.clone());
+        let prev_canon = normalize_abs_path(&prev.path);
         let same_file = self
             .workspace
             .active()
             .file_path
             .as_ref()
-            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .map(|p| normalize_abs_path(p))
             .is_some_and(|p| p == prev_canon);
 
         if !same_file {

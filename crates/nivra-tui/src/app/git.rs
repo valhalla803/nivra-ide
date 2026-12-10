@@ -82,7 +82,13 @@ impl App {
                     match self.git.restore_file(&entry) {
                         Ok(msg) => {
                             let full = self.git.full_path(&entry.path);
-                            self.open_file_in_workspace(full);
+                            if let Ok(reloaded) = self.workspace.reload_file(&full) {
+                                if reloaded {
+                                    self.on_active_tab_changed();
+                                } else if full.exists() {
+                                    self.open_file_in_workspace(full);
+                                }
+                            }
                             self.focus = Focus::Sidebar;
                             self.refresh_git();
                             self.status_message = Some(msg);

@@ -1,4 +1,5 @@
 use crate::client::LspClient;
+use crate::protocol::normalize_abs_path;
 use crate::registry::{find_server_binary, LspLanguage};
 use crate::types::LspEvent;
 use std::collections::HashMap;
@@ -26,8 +27,14 @@ impl LspManager {
     }
 
     pub fn ensure_server(&mut self, lang: LspLanguage) -> bool {
-        if self.clients.contains_key(&lang) {
-            return true;
+        if let Some(client) = self.clients.get(&lang) {
+            if client.is_alive() {
+                return true;
+            }
+            // Drop and reap dead client before respawning.
+            self.clients.remove(&lang);
+            self.versions
+                .retain(|path, _| LspLanguage::from_path(path) != Some(lang));
         }
         let Some(binary) = find_server_binary(lang) else {
             return false;
@@ -74,6 +81,9 @@ impl LspManager {
         let Some(lang) = LspLanguage::from_path(path) else {
             return;
         };
+        if !self.ensure_server(lang) {
+            return;
+        }
         let Some(client) = self.clients.get(&lang) else {
             return;
         };
@@ -98,6 +108,11 @@ impl LspManager {
         };
         if let Some(client) = self.clients.get(&lang) {
             if client.is_ready() {
+                let key = canonical_key(path);
+                if !self.versions.contains_key(&key) {
+                    self.versions.insert(key, 1);
+                    client.did_open(path, lang, 1, text);
+                }
                 client.did_save(path, text);
                 client.request_diagnostics(path);
             }
@@ -113,8 +128,19 @@ impl LspManager {
         }
     }
 
-    pub fn poll_events(&self) -> Vec<LspEvent> {
-        self.rx.try_iter().collect()
+    pub fn poll_events(&mut self) -> Vec<LspEvent> {
+        let events: Vec<LspEvent> = self.rx.try_iter().collect();
+        for ev in &events {
+            if let LspEvent::ServerError { lang, .. } = ev {
+                // Drop dead server immediately so it is reaped (no zombie) and can restart cleanly.
+                if self.clients.get(lang).is_some_and(|c| !c.is_alive()) {
+                    self.clients.remove(lang);
+                    self.versions
+                        .retain(|path, _| LspLanguage::from_path(path) != Some(*lang));
+                }
+            }
+        }
+        events
     }
 
     pub fn request_completion(&self, path: &Path, line: usize, col: usize, seq: u64) {
@@ -146,5 +172,5 @@ impl LspManager {
 }
 
 fn canonical_key(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    normalize_abs_path(path)
 }

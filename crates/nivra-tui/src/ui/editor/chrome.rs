@@ -1,6 +1,6 @@
 use crate::app::{App, SearchBar, SearchField};
 use crate::icons;
-use crate::layout::TabHit;
+use crate::layout::{str_display_width, TabHit};
 use crate::theme;
 use ratatui::{
     layout::Rect,
@@ -104,12 +104,16 @@ pub(super) fn render_search_bar(frame: &mut Frame, bar: &SearchBar, area: Rect) 
     );
 
     let (cursor_y, text_len) = match bar.active_field {
-        SearchField::Find => (area.y, bar.state.query.chars().count()),
-        SearchField::Replace if bar.show_replace => (area.y + 1, bar.state.replace.chars().count()),
-        _ => (area.y, bar.state.query.chars().count()),
+        SearchField::Find => (area.y, str_display_width(&bar.state.query)),
+        SearchField::Replace if bar.show_replace => {
+            (area.y + 1, str_display_width(&bar.state.replace))
+        }
+        _ => (area.y, str_display_width(&bar.state.query)),
     };
     let cursor_x = area.x + 9 + (text_len.min(field_width.saturating_sub(1))) as u16;
-    frame.set_cursor_position((cursor_x, cursor_y));
+    if cursor_x < area.x + area.width && cursor_y < area.y + area.height {
+        frame.set_cursor_position((cursor_x, cursor_y));
+    }
 }
 
 pub(super) fn render_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -134,7 +138,7 @@ pub(super) fn render_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
             if is_active { "▎" } else { " " },
             Style::default().fg(t.accent).bg(bg),
         ));
-        cur_x += 1;
+        cur_x = cur_x.saturating_add(1);
 
         let (glyph, glyph_color) = match &buf.file_path {
             Some(path) => icons::file_icon(path),
@@ -144,25 +148,26 @@ pub(super) fn render_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
             }
         };
 
+        let glyph_w = str_display_width(&glyph).max(1) as u16;
         spans.push(Span::styled(
             format!(" {} ", glyph),
             Style::default().fg(glyph_color).bg(bg),
         ));
-        cur_x += 3;
+        cur_x = cur_x.saturating_add(glyph_w + 2);
 
         let name = buf.display_name();
-        let name_len = name.chars().count() as u16;
+        let name_len = str_display_width(&name) as u16;
         spans.push(Span::styled(format!("{} ", name), label_style));
-        cur_x += name_len + 1;
+        cur_x = cur_x.saturating_add(name_len + 1);
 
         if buf.is_dirty {
             spans.push(Span::styled("● ", Style::default().fg(t.dirty).bg(bg)));
-            cur_x += 2;
+            cur_x = cur_x.saturating_add(2);
         }
 
         let close_x = cur_x;
         spans.push(Span::styled("× ", Style::default().fg(t.text_muted).bg(bg)));
-        cur_x += 2;
+        cur_x = cur_x.saturating_add(2);
 
         let end_x = cur_x;
         hits.push(TabHit {
@@ -173,7 +178,7 @@ pub(super) fn render_tabs(frame: &mut Frame, app: &mut App, area: Rect) {
         });
 
         spans.push(Span::styled("│", Style::default().fg(t.border).bg(t.bg_bar)));
-        cur_x += 1;
+        cur_x = cur_x.saturating_add(1);
     }
 
     app.layout.tabs = hits;

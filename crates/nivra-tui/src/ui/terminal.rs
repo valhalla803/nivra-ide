@@ -45,12 +45,15 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             let mut spans = Vec::with_capacity(inner.width as usize);
             for col in 0..inner.width {
                 if let Some(cell) = screen.cell(row, col) {
-                    let mut fg = map_color(cell.fgcolor(), Color::Reset);
-                    let mut bg = map_color(cell.bgcolor(), Color::Reset);
-                    if cell.inverse() {
-                        std::mem::swap(&mut fg, &mut bg);
+                    if cell.is_wide_continuation() {
+                        continue;
                     }
+                    let fg = map_color(cell.fgcolor(), Color::Reset);
+                    let bg = map_color(cell.bgcolor(), Color::Reset);
                     let mut style = Style::default().fg(fg).bg(bg);
+                    if cell.inverse() {
+                        style = style.add_modifier(Modifier::REVERSED);
+                    }
                     if cell.bold() {
                         style = style.add_modifier(Modifier::BOLD);
                     }

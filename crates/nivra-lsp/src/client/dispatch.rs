@@ -3,21 +3,21 @@ use super::parse::{
     parse_publish_diagnostics,
 };
 use super::PendingRequest;
-use crate::protocol::write_message;
 use crate::registry::LspLanguage;
 use crate::types::LspEvent;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_incoming(
     lang: LspLanguage,
     msg: &Value,
-    stdin: &Arc<Mutex<ChildStdin>>,
+    writer_tx: &Sender<Value>,
     ready: &Arc<AtomicBool>,
+    alive: &Arc<AtomicBool>,
     supports_pull: &Arc<AtomicBool>,
     pending: &Arc<Mutex<HashMap<i64, PendingRequest>>>,
     event_tx: &Sender<LspEvent>,
@@ -26,8 +26,9 @@ pub(super) fn handle_incoming(
         handle_response(
             lang,
             msg,
-            stdin,
+            writer_tx,
             ready,
+            alive,
             supports_pull,
             pending,
             event_tx,
@@ -58,9 +59,7 @@ pub(super) fn handle_incoming(
             "id": id,
             "result": result
         });
-        if let Ok(mut guard) = stdin.lock() {
-            let _ = write_message(&mut *guard, &reply);
-        }
+        let _ = writer_tx.send(reply);
 
         if method == "workspace/diagnostic/refresh" {
             let _ = event_tx.send(LspEvent::DiagnosticRefresh { lang });
@@ -81,11 +80,13 @@ pub(super) fn handle_incoming(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_response(
     lang: LspLanguage,
     msg: &Value,
-    stdin: &Arc<Mutex<ChildStdin>>,
+    writer_tx: &Sender<Value>,
     ready: &Arc<AtomicBool>,
+    alive: &Arc<AtomicBool>,
     supports_pull: &Arc<AtomicBool>,
     pending: &Arc<Mutex<HashMap<i64, PendingRequest>>>,
     event_tx: &Sender<LspEvent>,
@@ -94,22 +95,34 @@ fn handle_response(
         return;
     };
 
-    if id == 1 && msg.get("result").is_some() {
-        let has_pull = msg
-            .pointer("/result/capabilities/diagnosticProvider")
-            .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
-        supports_pull.store(has_pull, Ordering::Release);
+    if id == 1 {
+        if msg.get("result").is_some() {
+            let has_pull = msg
+                .pointer("/result/capabilities/diagnosticProvider")
+                .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+            supports_pull.store(has_pull, Ordering::Release);
 
-        let initialized = json!({
-            "jsonrpc": "2.0",
-            "method": "initialized",
-            "params": {}
-        });
-        if let Ok(mut guard) = stdin.lock() {
-            let _ = write_message(&mut *guard, &initialized);
+            let initialized = json!({
+                "jsonrpc": "2.0",
+                "method": "initialized",
+                "params": {}
+            });
+            let _ = writer_tx.send(initialized);
+            ready.store(true, Ordering::Release);
+            let _ = event_tx.send(LspEvent::ServerStarted { lang });
+        } else if let Some(err) = msg.get("error") {
+            let err_msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("initialize failed")
+                .to_string();
+            ready.store(false, Ordering::Release);
+            alive.store(false, Ordering::Release);
+            let _ = event_tx.send(LspEvent::ServerError {
+                lang,
+                message: err_msg,
+            });
         }
-        ready.store(true, Ordering::Release);
-        let _ = event_tx.send(LspEvent::ServerStarted { lang });
         return;
     }
 

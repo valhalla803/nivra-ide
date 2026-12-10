@@ -32,6 +32,7 @@ impl Editor {
             text: removed,
             cursor_before,
             cursor_after,
+            group: 0,
         });
         self.is_dirty = !self.history.is_at_saved();
     }
@@ -52,6 +53,7 @@ impl Editor {
             text: text.to_string(),
             cursor_before,
             cursor_after,
+            group: 0,
         });
         self.is_dirty = !self.history.is_at_saved();
     }
@@ -60,6 +62,7 @@ impl Editor {
         if text.is_empty() {
             return;
         }
+        self.history.begin_group();
         self.delete_selection();
         let mut row = self.cursor_row;
         let mut col = self.cursor_col;
@@ -72,18 +75,26 @@ impl Editor {
             }
         }
         self.insert_raw(text, (row, col));
+        self.history.end_group();
     }
 
     pub fn type_char(&mut self, c: char) {
         // Wrap the current selection when typing an opening bracket or quote.
         if let Some(selected) = self.selected_text() {
+            self.history.begin_group();
             if let Some(close) = smart_edit::closing_pair(c) {
                 self.delete_selection();
                 let wrapped = format!("{}{}{}", c, selected, close);
                 self.insert_str(&wrapped);
+                self.history.end_group();
                 return;
             }
             self.delete_selection();
+            let mut buf = [0u8; 4];
+            let s = c.encode_utf8(&mut buf);
+            self.insert_raw(s, (self.cursor_row, self.cursor_col + 1));
+            self.history.end_group();
+            return;
         }
 
         let idx = self.cursor_char_idx();
@@ -118,6 +129,7 @@ impl Editor {
     }
 
     pub fn insert_newline(&mut self) {
+        self.history.begin_group();
         self.delete_selection();
 
         let idx = self.cursor_char_idx();
@@ -142,6 +154,7 @@ impl Editor {
             let text = format!("\n{}\n{}", inner_indent, base_indent);
             let target = (self.cursor_row + 1, inner_indent.chars().count());
             self.insert_raw(&text, target);
+            self.history.end_group();
             return;
         }
 
@@ -154,6 +167,7 @@ impl Editor {
         let text = format!("\n{}", new_indent);
         let target = (self.cursor_row + 1, new_indent.chars().count());
         self.insert_raw(&text, target);
+        self.history.end_group();
     }
 
     pub fn backspace(&mut self) {
@@ -262,43 +276,55 @@ impl Editor {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(op) = self.history.pop_undo() else {
+        let ops = self.history.pop_undo_group();
+        if ops.is_empty() {
             return false;
-        };
+        }
         self.selection_anchor = None;
 
-        match op.kind {
-            EditKind::Insert => {
-                let end = op.idx + op.text.chars().count();
-                self.buffer.remove(op.idx..end);
+        for op in &ops {
+            match op.kind {
+                EditKind::Insert => {
+                    let end = op.idx + op.text.chars().count();
+                    if end <= self.buffer.len_chars() {
+                        self.buffer.remove(op.idx..end);
+                    }
+                }
+                EditKind::Delete => {
+                    let idx = op.idx.min(self.buffer.len_chars());
+                    self.buffer.insert(idx, &op.text);
+                }
             }
-            EditKind::Delete => {
-                self.buffer.insert(op.idx, &op.text);
-            }
+            (self.cursor_row, self.cursor_col) = op.cursor_before;
         }
 
-        (self.cursor_row, self.cursor_col) = op.cursor_before;
         self.is_dirty = !self.history.is_at_saved();
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(op) = self.history.pop_redo() else {
+        let ops = self.history.pop_redo_group();
+        if ops.is_empty() {
             return false;
-        };
+        }
         self.selection_anchor = None;
 
-        match op.kind {
-            EditKind::Insert => {
-                self.buffer.insert(op.idx, &op.text);
+        for op in &ops {
+            match op.kind {
+                EditKind::Insert => {
+                    let idx = op.idx.min(self.buffer.len_chars());
+                    self.buffer.insert(idx, &op.text);
+                }
+                EditKind::Delete => {
+                    let end = op.idx + op.text.chars().count();
+                    if end <= self.buffer.len_chars() {
+                        self.buffer.remove(op.idx..end);
+                    }
+                }
             }
-            EditKind::Delete => {
-                let end = op.idx + op.text.chars().count();
-                self.buffer.remove(op.idx..end);
-            }
+            (self.cursor_row, self.cursor_col) = op.cursor_after;
         }
 
-        (self.cursor_row, self.cursor_col) = op.cursor_after;
         self.is_dirty = !self.history.is_at_saved();
         true
     }
@@ -308,6 +334,7 @@ impl Editor {
         if start > end || end > len {
             return;
         }
+        self.history.begin_group();
         self.selection_anchor = None;
         let start_pos = self.char_idx_to_pos(start);
         self.remove_range(start, end, start_pos);
@@ -315,12 +342,14 @@ impl Editor {
         if !replacement.is_empty() {
             self.insert_str(replacement);
         }
+        self.history.end_group();
     }
 
     pub fn replace_all(&mut self, matches: &[SearchMatch], replacement: &str) {
         if matches.is_empty() {
             return;
         }
+        self.history.begin_group();
         self.selection_anchor = None;
         // Replace from bottom to top so earlier character offsets remain valid.
         for m in matches.iter().rev() {
@@ -335,5 +364,6 @@ impl Editor {
                 self.insert_str(replacement);
             }
         }
+        self.history.end_group();
     }
 }

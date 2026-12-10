@@ -81,7 +81,6 @@ impl GitState {
         }
         self.is_repo = true;
 
-        // Works both on newly initialized repos (unborn HEAD) and normal branches.
         let branch = Command::new("git")
             .args(["symbolic-ref", "--short", "HEAD"])
             .current_dir(&self.repo_root)
@@ -129,7 +128,6 @@ impl GitState {
             let Some(x) = chars.next() else { continue };
             let Some(y) = chars.next() else { continue };
             let path = part[3..].to_string();
-            // In `-z` format, renames/copies emit the original path as the next NUL-delimited field.
             if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
                 let _ = parts.next();
             }

@@ -4,6 +4,10 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 
+const MAX_HIGHLIGHT_LINES: usize = 15_000;
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 4_096;
+const FALLBACK_RGB: (u8, u8, u8) = (205, 214, 244);
+
 #[derive(Clone, Debug)]
 pub struct HighlightSpan {
     pub text: String,
@@ -32,11 +36,31 @@ impl SyntaxHighlighter {
         };
 
         let syntax = self.detect_syntax(path, &first_line);
+
+        // Skip expensive full-buffer highlighting on very large files to keep editing responsive.
+        if buffer.len_lines() > MAX_HIGHLIGHT_LINES {
+            return (syntax.name.clone(), Vec::new());
+        }
+
         let mut h = HighlightLines::new(syntax, &self.theme);
         let mut lines = Vec::with_capacity(buffer.len_lines());
 
         for line in buffer.lines() {
             let line_str = line.to_string();
+            if line_str.len() > MAX_HIGHLIGHT_LINE_BYTES {
+                let clean = line_str.trim_end_matches(&['\r', '\n'][..]);
+                let spans = if clean.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![HighlightSpan {
+                        text: clean.to_string(),
+                        rgb: FALLBACK_RGB,
+                    }]
+                };
+                lines.push(spans);
+                continue;
+            }
+
             let spans = match h.highlight_line(&line_str, &self.syntax_set) {
                 Ok(ranges) => ranges
                     .into_iter()

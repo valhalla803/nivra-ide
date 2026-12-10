@@ -24,7 +24,7 @@ pub struct FileExplorer {
 
 impl FileExplorer {
     pub fn new(dir: PathBuf) -> io::Result<Self> {
-        let root = fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from("."));
+        let root = fs::canonicalize(dir)?;
         let mut explorer = Self {
             root,
             nodes: Vec::new(),
@@ -270,7 +270,13 @@ impl FileExplorer {
         if new_path == node.path {
             return Ok((node.path, new_path));
         }
-        if new_path.exists() {
+
+        let is_case_only_rename = node
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|old| old.eq_ignore_ascii_case(trimmed));
+        if new_path.exists() && !is_case_only_rename {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Target already exists",
@@ -303,7 +309,11 @@ impl FileExplorer {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Nothing selected"));
         };
 
-        if node.is_dir {
+        let is_symlink = fs::symlink_metadata(&node.path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+
+        if node.is_dir && !is_symlink {
             fs::remove_dir_all(&node.path)?;
         } else {
             fs::remove_file(&node.path)?;
@@ -313,6 +323,7 @@ impl FileExplorer {
         self.rebuild()?;
         Ok(node.path)
     }
+
     pub fn toggle_hidden(&mut self) -> io::Result<()> {
         self.show_hidden = !self.show_hidden;
         self.rebuild()

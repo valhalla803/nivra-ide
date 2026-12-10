@@ -12,7 +12,7 @@ pub use completion::CompletionPopup;
 use crate::commands::CommandPalette;
 use crate::layout::UiLayout;
 use crate::terminal::EmbeddedTerminal;
-use nivra_core::git::{GitState};
+use nivra_core::git::GitState;
 
 use arboard::Clipboard;
 
@@ -112,6 +112,7 @@ pub struct App {
     noticed_missing_lsp: HashSet<LspLanguage>,
     lsp: LspManager,
     lsp_dirty_since: Option<Instant>,
+    lsp_dirty_path: Option<PathBuf>,
     pushed_diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
     pulled_diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
     completion_seq: u64,
@@ -162,6 +163,7 @@ impl App {
             noticed_missing_lsp: HashSet::new(),
             lsp,
             lsp_dirty_since: None,
+            lsp_dirty_path: None,
             pushed_diagnostics: HashMap::new(),
             pulled_diagnostics: HashMap::new(),
             completion_seq: 0,
@@ -183,14 +185,20 @@ impl App {
         self.mark_lsp_dirty();
     }
 
+    pub(super) fn on_active_tab_changed(&mut self) {
+        self.hover = None;
+        self.completion = None;
+        self.completion_pending_since = None;
+        self.refresh_search();
+        self.check_lsp_for_active_file();
+        self.sync_active_to_lsp();
+    }
+
     pub fn open_file_in_workspace(&mut self, path: PathBuf) {
+        self.flush_lsp_changes();
         if self.workspace.open_file(path).is_ok() {
             self.focus = Focus::Editor;
-            self.hover = None;
-            self.completion = None;
-            self.refresh_search();
-            self.check_lsp_for_active_file();
-            self.sync_active_to_lsp();
+            self.on_active_tab_changed();
         }
     }
 

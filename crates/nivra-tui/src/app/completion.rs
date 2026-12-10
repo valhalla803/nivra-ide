@@ -1,4 +1,5 @@
 use super::{App, Focus};
+use nivra_lsp::protocol::{normalize_abs_path, utf16_col_to_char};
 use nivra_lsp::{CompletionItem, LspEvent};
 use std::time::Duration;
 
@@ -100,7 +101,7 @@ impl App {
                     .active()
                     .file_path
                     .as_ref()
-                    .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+                    .map(|p| normalize_abs_path(p))
                     .is_some_and(|p| p == path);
                 if active_matches && self.focus == Focus::Editor {
                     let (start_row, start_col, prefix) = self.completion_prefix();
@@ -141,32 +142,59 @@ impl App {
 
     pub(super) fn trigger_completion(&mut self) {
         self.flush_lsp_changes();
+        let utf16_col = self.active_utf16_col();
         let editor = self.workspace.active();
         let Some(ref path) = editor.file_path else {
             return;
         };
         let row = editor.cursor_row;
-        let col = editor.cursor_col;
         self.completion_seq = self.completion_seq.wrapping_add(1);
         self.lsp
-            .request_completion(path, row, col, self.completion_seq);
+            .request_completion(path, row, utf16_col, self.completion_seq);
     }
 
     pub(super) fn accept_completion(&mut self) {
         let Some(popup) = self.completion.take() else {
             return;
         };
-        let Some(insert_text) = popup.selected_item().map(|i| i.insert_text.clone()) else {
+        let Some(item) = popup.selected_item().cloned() else {
             return;
         };
+
+        // If the server provided a textEdit range on the current line, apply it directly.
+        if let Some((sl, sc_u16, el, ec_u16)) = item.replace_range {
+            let editor = self.workspace.active();
+            if sl == el && sl == editor.cursor_row && sl < editor.buffer.len_lines() {
+                let line = editor.buffer.line(sl).to_string();
+                let clean = line.trim_end_matches(&['\r', '\n'][..]);
+                let start_col = utf16_col_to_char(clean, sc_u16);
+                let end_col = utf16_col_to_char(clean, ec_u16).max(editor.cursor_col);
+                let line_start = editor.buffer.line_to_char(sl);
+                let start_char = line_start + start_col;
+                let end_char = (line_start + end_col).min(editor.buffer.len_chars());
+                let insert_text = item.insert_text;
+                self.edit_active(|e| {
+                    e.replace_range(start_char, end_char, &insert_text);
+                });
+                return;
+            }
+        }
+
+        let insert_text = item.insert_text;
+        let cur_row = self.workspace.active().cursor_row;
         let cur_col = self.workspace.active().cursor_col;
-        let remove_len = cur_col.saturating_sub(popup.start_col);
 
         self.edit_active(|e| {
-            for _ in 0..remove_len {
-                e.backspace();
+            // Clear any active selection first so backspaces don't delete text before start_col.
+            e.selection_anchor = None;
+            if e.cursor_row == popup.start_row && cur_row == popup.start_row {
+                let line_start = e.buffer.line_to_char(cur_row);
+                let start_char = line_start + popup.start_col.min(cur_col);
+                let end_char = line_start + cur_col;
+                e.replace_range(start_char, end_char, &insert_text);
+            } else {
+                e.insert_str(&insert_text);
             }
-            e.insert_str(&insert_text);
         });
     }
 

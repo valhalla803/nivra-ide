@@ -85,7 +85,18 @@ fn send_progress(tx: &Sender<InstallEvent>, lang: LspLanguage, msg: &str) {
     });
 }
 
+fn first_error_line(stderr: &[u8], fallback: &str) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
 fn install_rust_analyzer(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
+    let mut last_err: Option<String> = None;
+
     if find_in_path("rustup").is_some() {
         send_progress(tx, LspLanguage::Rust, "Installing rust-analyzer via rustup...");
         let out = Command::new("rustup")
@@ -97,15 +108,25 @@ fn install_rust_analyzer(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
             if let Some(bin) = find_server_binary(LspLanguage::Rust) {
                 return Ok(bin);
             }
+        } else {
+            last_err = Some(format!(
+                "rustup failed: {}",
+                first_error_line(&out.stderr, "unknown error")
+            ));
         }
     }
 
     // Fallback: download the prebuilt binary directly into nivra's local lsp folder.
-    let target = rust_analyzer_target()
-        .ok_or_else(|| "Unsupported platform for automatic rust-analyzer download".to_string())?;
+    let target = rust_analyzer_target().ok_or_else(|| {
+        last_err
+            .clone()
+            .unwrap_or_else(|| "Unsupported platform for automatic rust-analyzer download".to_string())
+    })?;
 
     if find_in_path("curl").is_none() || find_in_path("gunzip").is_none() {
-        return Err("Need rustup, or curl + gunzip to install rust-analyzer".to_string());
+        return Err(last_err.unwrap_or_else(|| {
+            "Need rustup, or curl + gunzip to install rust-analyzer".to_string()
+        }));
     }
 
     let dir = lsp_root_dir().join("rust-analyzer");
@@ -127,7 +148,11 @@ fn install_rust_analyzer(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to run curl: {}", e))?;
 
     if !dl.status.success() {
-        return Err("Failed to download rust-analyzer from GitHub".to_string());
+        let _ = fs::remove_file(&gz_path);
+        return Err(format!(
+            "Failed to download rust-analyzer: {}",
+            first_error_line(&dl.stderr, "network error")
+        ));
     }
 
     send_progress(tx, LspLanguage::Rust, "Extracting rust-analyzer...");
@@ -138,7 +163,11 @@ fn install_rust_analyzer(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to run gunzip: {}", e))?;
 
     if !unzip.status.success() {
-        return Err("Failed to extract rust-analyzer archive".to_string());
+        let _ = fs::remove_file(&gz_path);
+        return Err(format!(
+            "Failed to extract rust-analyzer: {}",
+            first_error_line(&unzip.stderr, "extraction error")
+        ));
     }
 
     #[cfg(unix)]
@@ -166,6 +195,8 @@ fn install_pyright(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
     let dir = lsp_root_dir().join("pyright");
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create directory: {}", e))?;
 
+    let mut last_err: Option<String> = None;
+
     if find_in_path("npm").is_some() {
         send_progress(tx, LspLanguage::Python, "Installing pyright via npm...");
         let out = Command::new("npm")
@@ -176,43 +207,73 @@ fn install_pyright(tx: &Sender<InstallEvent>) -> Result<PathBuf, String> {
             .map_err(|e| format!("Failed to run npm: {}", e))?;
 
         if out.status.success() {
-            let bin = dir
-                .join("node_modules")
-                .join(".bin")
-                .join("pyright-langserver");
+            let bin_name = if cfg!(windows) {
+                "pyright-langserver.cmd"
+            } else {
+                "pyright-langserver"
+            };
+            let bin = dir.join("node_modules").join(".bin").join(bin_name);
             if bin.is_file() {
                 return Ok(bin);
             }
+        } else {
+            last_err = Some(format!(
+                "npm install failed: {}",
+                first_error_line(&out.stderr, "unknown error")
+            ));
         }
     }
 
-    if find_in_path("python3").is_some() {
+    let python_cmd = if find_in_path("python3").is_some() {
+        Some("python3")
+    } else if find_in_path("python").is_some() {
+        Some("python")
+    } else {
+        None
+    };
+
+    if let Some(py) = python_cmd {
         let venv = dir.join("venv");
         send_progress(tx, LspLanguage::Python, "Creating Python venv for pyright...");
-        let create = Command::new("python3")
+        let create = Command::new(py)
             .args(["-m", "venv"])
             .arg(&venv)
             .output()
             .map_err(|e| format!("Failed to create venv: {}", e))?;
 
         if !create.status.success() {
-            return Err("Failed to create Python virtual environment".to_string());
+            return Err(format!(
+                "Failed to create Python venv: {}",
+                first_error_line(&create.stderr, "unknown error")
+            ));
         }
 
         send_progress(tx, LspLanguage::Python, "Installing pyright via pip...");
-        let pip = venv.join("bin").join("pip");
+        let scripts_dir = if cfg!(windows) { "Scripts" } else { "bin" };
+        let pip_name = if cfg!(windows) { "pip.exe" } else { "pip" };
+        let bin_name = if cfg!(windows) {
+            "pyright-langserver.exe"
+        } else {
+            "pyright-langserver"
+        };
+        let pip = venv.join(scripts_dir).join(pip_name);
         let install = Command::new(&pip)
             .args(["install", "--quiet", "pyright"])
             .output()
             .map_err(|e| format!("Failed to run pip: {}", e))?;
 
         if install.status.success() {
-            let bin = venv.join("bin").join("pyright-langserver");
+            let bin = venv.join(scripts_dir).join(bin_name);
             if bin.is_file() {
                 return Ok(bin);
             }
+        } else {
+            last_err = Some(format!(
+                "pip install failed: {}",
+                first_error_line(&install.stderr, "unknown error")
+            ));
         }
     }
 
-    Err("Need npm or python3 to install pyright".to_string())
+    Err(last_err.unwrap_or_else(|| "Need npm or python3 to install pyright".to_string()))
 }

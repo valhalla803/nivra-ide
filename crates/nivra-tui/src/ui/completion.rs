@@ -1,4 +1,5 @@
 use crate::app::App;
+use crate::layout::line_visual_col;
 use crate::theme;
 use nivra_lsp::CompletionKind;
 use ratatui::{
@@ -19,27 +20,47 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     let t = theme::current();
     let area = frame.area();
+    if area.width < 6 || area.height < 3 {
+        return;
+    }
+
     let editor_rect = app.layout.editor_text;
     let editor = app.workspace.active();
+    let cursor_vis_col = editor
+        .buffer
+        .get_line(editor.cursor_row)
+        .map(|l| line_visual_col(&l.to_string(), editor.cursor_col))
+        .unwrap_or(0);
 
     let cursor_x = editor_rect.x
         + app.layout.gutter_width
-        + editor.cursor_col.saturating_sub(editor.scroll_x) as u16;
+        + cursor_vis_col.saturating_sub(editor.scroll_x) as u16;
     let cursor_y = editor_rect.y + editor.cursor_row.saturating_sub(editor.scroll_y) as u16;
 
-    let max_visible = 8usize;
+    let max_visible = 8usize.min(area.height.saturating_sub(2) as usize);
+    if max_visible == 0 {
+        return;
+    }
     let visible_rows = popup.filtered.len().min(max_visible);
     popup.adjust_scroll(visible_rows);
 
-    let box_height = (visible_rows as u16) + 2;
+    let box_height = ((visible_rows as u16) + 2).min(area.height);
     let box_width = 46u16.min(area.width.saturating_sub(2));
+    if box_width < 4 || box_height < 3 {
+        return;
+    }
 
-    let x = cursor_x.min(area.x + area.width.saturating_sub(box_width));
+    let x = cursor_x
+        .max(area.x)
+        .min(area.x + area.width.saturating_sub(box_width));
     let space_below = (area.y + area.height).saturating_sub(cursor_y + 1);
     let y = if space_below >= box_height {
         cursor_y + 1
     } else {
-        cursor_y.saturating_sub(box_height)
+        cursor_y
+            .saturating_sub(box_height)
+            .max(area.y)
+            .min(area.y + area.height.saturating_sub(box_height))
     };
 
     let rect = Rect {

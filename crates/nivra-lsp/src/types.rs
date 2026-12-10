@@ -71,6 +71,8 @@ pub struct CompletionItem {
     pub filter_text: String,
     pub detail: Option<String>,
     pub kind: CompletionKind,
+    /// Optional single/multi-line LSP textEdit range: `(start_line, start_col_utf16, end_line, end_col_utf16)`.
+    pub replace_range: Option<(usize, usize, usize, usize)>,
 }
 
 #[derive(Clone, Debug)]

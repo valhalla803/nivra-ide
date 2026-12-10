@@ -3,16 +3,16 @@ mod parse;
 
 use dispatch::handle_incoming;
 
-use crate::protocol::{path_to_uri, read_message, write_message};
+use crate::protocol::{normalize_abs_path, path_to_uri, read_message, write_message};
 use crate::registry::LspLanguage;
 use crate::types::LspEvent;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -25,9 +25,10 @@ enum PendingRequest {
 
 pub struct LspClient {
     child: Child,
-    stdin: Arc<Mutex<ChildStdin>>,
+    writer_tx: Sender<Value>,
     next_id: AtomicI64,
     ready: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     supports_pull: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     pending: Arc<Mutex<HashMap<i64, PendingRequest>>>,
@@ -49,7 +50,7 @@ impl LspClient {
             .spawn()
             .map_err(|e| format!("Failed to spawn {}: {}", lang.server_name(), e))?;
 
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "Failed to open LSP stdin".to_string())?;
@@ -58,30 +59,63 @@ impl LspClient {
             .take()
             .ok_or_else(|| "Failed to open LSP stdout".to_string())?;
 
-        let stdin = Arc::new(Mutex::new(stdin));
+        let (writer_tx, writer_rx) = mpsc::channel::<Value>();
         let ready = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
         let supports_pull = Arc::new(AtomicBool::new(false));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(Mutex::new(HashMap::new()));
 
-        let reader_stdin = Arc::clone(&stdin);
+        // Dedicated writer thread prevents UI freezes and bidirectional pipe deadlocks.
+        let writer_alive = Arc::clone(&alive);
+        thread::spawn(move || {
+            for msg in writer_rx {
+                if write_message(&mut stdin, &msg).is_err() {
+                    writer_alive.store(false, Ordering::Release);
+                    break;
+                }
+            }
+        });
+
+        let reader_tx = writer_tx.clone();
         let reader_ready = Arc::clone(&ready);
+        let reader_alive = Arc::clone(&alive);
         let reader_supports_pull = Arc::clone(&supports_pull);
         let reader_shutting_down = Arc::clone(&shutting_down);
         let reader_pending = Arc::clone(&pending);
 
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            while let Ok(Some(msg)) = read_message(&mut reader) {
-                handle_incoming(
-                    lang,
-                    &msg,
-                    &reader_stdin,
-                    &reader_ready,
-                    &reader_supports_pull,
-                    &reader_pending,
-                    &event_tx,
-                );
+            loop {
+                match read_message(&mut reader) {
+                    Ok(Some(msg)) => {
+                        handle_incoming(
+                            lang,
+                            &msg,
+                            &reader_tx,
+                            &reader_ready,
+                            &reader_alive,
+                            &reader_supports_pull,
+                            &reader_pending,
+                            &event_tx,
+                        );
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        if !reader_shutting_down.load(Ordering::Acquire) {
+                            let _ = event_tx.send(LspEvent::ServerError {
+                                lang,
+                                message: format!("protocol error: {}", err),
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+            reader_ready.store(false, Ordering::Release);
+            reader_alive.store(false, Ordering::Release);
+            if let Ok(mut map) = reader_pending.lock() {
+                map.clear();
             }
             if !reader_shutting_down.load(Ordering::Acquire) {
                 let _ = event_tx.send(LspEvent::ServerError {
@@ -93,9 +127,10 @@ impl LspClient {
 
         let client = Self {
             child,
-            stdin,
+            writer_tx,
             next_id: AtomicI64::new(1),
             ready,
+            alive,
             supports_pull,
             shutting_down,
             pending,
@@ -106,7 +141,11 @@ impl LspClient {
     }
 
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.alive.load(Ordering::Acquire) && self.ready.load(Ordering::Acquire)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     fn send_initialize(&self, root_dir: &Path) -> Result<(), String> {
@@ -157,7 +196,7 @@ impl LspClient {
             }
         });
 
-        self.send(&req)
+        self.send(req)
     }
 
     pub fn did_open(&self, path: &Path, lang: LspLanguage, version: i32, text: &str) {
@@ -176,7 +215,7 @@ impl LspClient {
                 }
             }
         });
-        let _ = self.send(&msg);
+        let _ = self.send(msg);
     }
 
     pub fn did_change(&self, path: &Path, version: i32, text: &str) {
@@ -194,7 +233,7 @@ impl LspClient {
                 "contentChanges": [{ "text": text }]
             }
         });
-        let _ = self.send(&msg);
+        let _ = self.send(msg);
     }
 
     pub fn did_save(&self, path: &Path, text: &str) {
@@ -209,7 +248,7 @@ impl LspClient {
                 "text": text
             }
         });
-        let _ = self.send(&msg);
+        let _ = self.send(msg);
     }
 
     pub fn request_diagnostics(&self, path: &Path) {
@@ -217,7 +256,7 @@ impl LspClient {
             return;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let key = normalize_abs_path(path);
         if let Ok(mut map) = self.pending.lock() {
             map.insert(id, PendingRequest::Diagnostics(key));
         }
@@ -229,7 +268,11 @@ impl LspClient {
                 "textDocument": { "uri": path_to_uri(path) }
             }
         });
-        let _ = self.send(&req);
+        if self.send(req).is_err() {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
+        }
     }
 
     pub fn request_completion(&self, path: &Path, line: usize, col: usize, seq: u64) {
@@ -237,7 +280,7 @@ impl LspClient {
             return;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let key = normalize_abs_path(path);
         if let Ok(mut map) = self.pending.lock() {
             map.insert(id, PendingRequest::Completion { path: key, seq });
         }
@@ -250,7 +293,11 @@ impl LspClient {
                 "position": { "line": line, "character": col }
             }
         });
-        let _ = self.send(&req);
+        if self.send(req).is_err() {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
+        }
     }
 
     pub fn request_definition(&self, path: &Path, line: usize, col: usize, seq: u64) {
@@ -270,7 +317,11 @@ impl LspClient {
                 "position": { "line": line, "character": col }
             }
         });
-        let _ = self.send(&req);
+        if self.send(req).is_err() {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
+        }
     }
 
     pub fn request_hover(&self, path: &Path, line: usize, col: usize, seq: u64) {
@@ -290,29 +341,33 @@ impl LspClient {
                 "position": { "line": line, "character": col }
             }
         });
-        let _ = self.send(&req);
+        if self.send(req).is_err() {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
+        }
     }
 
-    fn send(&self, payload: &Value) -> Result<(), String> {
-        let mut guard = self
-            .stdin
-            .lock()
-            .map_err(|_| "LSP stdin lock poisoned".to_string())?;
-        write_message(&mut *guard, payload).map_err(|e| e.to_string())
+    fn send(&self, payload: Value) -> Result<(), String> {
+        self.writer_tx
+            .send(payload)
+            .map_err(|_| "LSP writer channel closed".to_string())
     }
 }
 
 impl Drop for LspClient {
     fn drop(&mut self) {
         self.shutting_down.store(true, Ordering::Release);
+        self.ready.store(false, Ordering::Release);
+        self.alive.store(false, Ordering::Release);
         let shutdown = json!({
             "jsonrpc": "2.0",
             "id": self.next_id.fetch_add(1, Ordering::Relaxed),
             "method": "shutdown",
             "params": null
         });
-        let _ = self.send(&shutdown);
-        let _ = self.send(&json!({ "jsonrpc": "2.0", "method": "exit" }));
+        let _ = self.send(shutdown);
+        let _ = self.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

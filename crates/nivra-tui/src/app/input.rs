@@ -101,20 +101,28 @@ impl App {
                 return;
             }
             KeyCode::Char('n') if ctrl && !shift => {
+                self.flush_lsp_changes();
                 self.workspace.new_tab();
                 self.focus = Focus::Editor;
+                self.on_active_tab_changed();
                 return;
             }
             KeyCode::Char('w') if ctrl && !shift => {
+                self.flush_lsp_changes();
                 self.workspace.close_active_tab();
+                self.on_active_tab_changed();
                 return;
             }
             KeyCode::Right if alt => {
+                self.flush_lsp_changes();
                 self.workspace.next_tab();
+                self.on_active_tab_changed();
                 return;
             }
             KeyCode::PageDown if ctrl => {
+                self.flush_lsp_changes();
                 self.workspace.next_tab();
+                self.on_active_tab_changed();
                 return;
             }
             KeyCode::Left if alt => {
@@ -123,12 +131,16 @@ impl App {
                     return;
                 }
                 if !self.jump_back_definition() {
+                    self.flush_lsp_changes();
                     self.workspace.prev_tab();
+                    self.on_active_tab_changed();
                 }
                 return;
             }
             KeyCode::PageUp if ctrl => {
+                self.flush_lsp_changes();
                 self.workspace.prev_tab();
+                self.on_active_tab_changed();
                 return;
             }
             KeyCode::Char('b') if ctrl && !shift => {
@@ -186,6 +198,19 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if let Some(palette) = self.palette.as_mut() {
+            for c in text.chars().filter(|c| *c != '\n' && *c != '\r') {
+                palette.push_char(c);
+            }
+            return;
+        }
+        if let Some(modal) = self.modal.as_mut() {
+            for c in text.chars().filter(|c| *c != '\n' && *c != '\r') {
+                modal.input.push(c);
+            }
+            modal.error = None;
+            return;
+        }
         if let Some(finder) = self.finder.as_mut() {
             for c in text.chars().filter(|c| *c != '\n' && *c != '\r') {
                 finder.push_char(c);
@@ -216,10 +241,19 @@ impl App {
             }
             return;
         }
-        if self.focus == Focus::Sidebar && self.sidebar_tab == SidebarTab::Search {
-            let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
-            self.project_search.query.push_str(&clean);
-            self.project_search.search(&self.explorer.root);
+        if self.focus == Focus::Sidebar {
+            match self.sidebar_tab {
+                SidebarTab::Search => {
+                    let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                    self.project_search.query.push_str(&clean);
+                    self.project_search.search(&self.explorer.root);
+                }
+                SidebarTab::Git if self.git_editing_commit => {
+                    let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                    self.git_commit_input.push_str(&clean);
+                }
+                _ => {}
+            }
             return;
         }
         if self.focus == Focus::Terminal {

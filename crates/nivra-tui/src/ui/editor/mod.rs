@@ -5,6 +5,7 @@ use chrome::{render_search_bar, render_tabs};
 use spans::push_highlighted_spans;
 
 use crate::app::{App, Focus};
+use crate::layout::line_visual_col;
 use crate::theme;
 use nivra_core::HighlightSpan;
 use nivra_lsp::{Diagnostic, DiagnosticSeverity};
@@ -45,7 +46,9 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let text_area = chunks[2];
-    let gutter_width: u16 = 6;
+    let total_lines_pre = app.workspace.active().buffer.len_lines();
+    let num_width = total_lines_pre.max(1).to_string().len().max(4);
+    let gutter_width: u16 = (num_width + 2) as u16;
     app.layout.editor_text = text_area;
     app.layout.gutter_width = gutter_width;
 
@@ -70,6 +73,23 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let editor = app.workspace.active_mut();
     editor.adjust_scroll(view_height, view_width);
+
+    let cursor_vis_col = editor
+        .buffer
+        .get_line(editor.cursor_row)
+        .map(|l| line_visual_col(&l.to_string(), editor.cursor_col))
+        .unwrap_or(0);
+
+    if view_width > 0
+        && editor.cursor_row >= editor.scroll_y
+        && editor.cursor_row < editor.scroll_y + view_height
+    {
+        if cursor_vis_col < editor.scroll_x {
+            editor.scroll_x = cursor_vis_col;
+        } else if cursor_vis_col >= editor.scroll_x + view_width {
+            editor.scroll_x = cursor_vis_col + 1 - view_width;
+        }
+    }
 
     let selection = editor.selection_range();
     let total_lines = editor.buffer.len_lines();
@@ -131,7 +151,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
         let mut spans = vec![
             Span::styled(
-                format!("{:>4}", row + 1),
+                format!("{:>width$}", row + 1, width = num_width),
                 Style::default()
                     .fg(if is_current { t.accent } else { t.text_muted })
                     .bg(row_bg),
@@ -191,12 +211,16 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         && app.search.is_none()
         && app.palette.is_none()
         && app.modal.is_none()
+        && editor.cursor_row >= editor.scroll_y
+        && editor.cursor_row < editor.scroll_y + view_height
+        && cursor_vis_col >= editor.scroll_x
     {
-        let cursor_x = text_area.x
-            + gutter_width
-            + (editor.cursor_col.saturating_sub(editor.scroll_x)) as u16;
-        let cursor_y = text_area.y + (editor.cursor_row.saturating_sub(editor.scroll_y)) as u16;
-        frame.set_cursor_position((cursor_x, cursor_y));
+        let rel_x = (cursor_vis_col - editor.scroll_x) as u16;
+        let cursor_x = text_area.x + gutter_width + rel_x;
+        let cursor_y = text_area.y + (editor.cursor_row - editor.scroll_y) as u16;
+        if cursor_x < text_area.x + text_area.width && cursor_y < text_area.y + text_area.height {
+            frame.set_cursor_position((cursor_x, cursor_y));
+        }
     }
 }
 

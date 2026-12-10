@@ -1,4 +1,5 @@
 use crate::app::App;
+use crate::layout::line_visual_col;
 use crate::theme;
 use ratatui::{
     layout::Rect,
@@ -15,16 +16,31 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     let t = theme::current();
     let area = frame.area();
+    if area.width < 10 || area.height < 3 {
+        return;
+    }
+
     let editor_rect = app.layout.editor_text;
     let editor = app.workspace.active();
+    let cursor_vis_col = editor
+        .buffer
+        .get_line(editor.cursor_row)
+        .map(|l| line_visual_col(&l.to_string(), editor.cursor_col))
+        .unwrap_or(0);
 
     let cursor_x = editor_rect.x
         + app.layout.gutter_width
-        + editor.cursor_col.saturating_sub(editor.scroll_x) as u16;
+        + cursor_vis_col.saturating_sub(editor.scroll_x) as u16;
     let cursor_y = editor_rect.y + editor.cursor_row.saturating_sub(editor.scroll_y) as u16;
 
-    let max_width = 58u16.min(area.width.saturating_sub(4)).max(20);
+    let max_width = 58u16.min(area.width.saturating_sub(4));
+    if max_width < 6 {
+        return;
+    }
     let inner_max_w = max_width.saturating_sub(2) as usize;
+    if inner_max_w == 0 {
+        return;
+    }
 
     let mut wrapped_lines: Vec<String> = Vec::new();
     for line in info.contents.lines() {
@@ -49,21 +65,30 @@ pub fn render(frame: &mut Frame, app: &App) {
         return;
     }
 
-    let visible_lines = wrapped_lines.len().min(8);
-    let box_height = (visible_lines as u16) + 2;
+    let max_visible = 8usize.min(area.height.saturating_sub(2) as usize);
+    if max_visible == 0 {
+        return;
+    }
+    let visible_lines = wrapped_lines.len().min(max_visible);
+    let box_height = ((visible_lines as u16) + 2).min(area.height);
     let widest = wrapped_lines
         .iter()
         .take(visible_lines)
         .map(|l| l.chars().count() as u16)
         .max()
         .unwrap_or(16);
-    let box_width = (widest + 4).clamp(18, max_width);
+    let min_width = 18u16.min(max_width);
+    let box_width = (widest + 4).clamp(min_width, max_width);
 
-    let x = cursor_x.min((area.x + area.width).saturating_sub(box_width));
-    let y = if cursor_y >= box_height {
+    let x = cursor_x
+        .max(area.x)
+        .min((area.x + area.width).saturating_sub(box_width));
+    let y = if cursor_y >= area.y + box_height {
         cursor_y - box_height
     } else {
-        (cursor_y + 1).min((area.y + area.height).saturating_sub(box_height))
+        (cursor_y + 1)
+            .max(area.y)
+            .min((area.y + area.height).saturating_sub(box_height))
     };
 
     let rect = Rect {
@@ -89,7 +114,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     let lines: Vec<Line> = wrapped_lines
         .into_iter()
         .take(visible_lines)
-        .map(|text| Line::from(text))
+        .map(Line::from)
         .collect();
 
     frame.render_widget(

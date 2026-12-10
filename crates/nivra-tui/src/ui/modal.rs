@@ -23,8 +23,11 @@ pub fn render(frame: &mut Frame, app: &App) {
     };
 
     let area = frame.area();
-    let popup_width = 48.min(area.width.saturating_sub(4));
-    let popup_height = if modal.error.is_some() { 5 } else { 4 };
+    let popup_width = 48u16.min(area.width.saturating_sub(4));
+    let popup_height = (if modal.error.is_some() { 5u16 } else { 4u16 }).min(area.height);
+    if popup_width < 4 || popup_height < 3 {
+        return;
+    }
 
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(popup_width)) / 2,
@@ -72,7 +75,9 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     frame.render_widget(Paragraph::new(lines), inner);
 
-    let cursor_x =
-        inner.x + 3 + (modal.input.chars().count() as u16).min(inner.width.saturating_sub(4));
-    frame.set_cursor_position((cursor_x, inner.y));
+    if inner.width > 3 && inner.height > 0 {
+        let cursor_x =
+            inner.x + 3 + (modal.input.chars().count() as u16).min(inner.width.saturating_sub(4));
+        frame.set_cursor_position((cursor_x, inner.y));
+    }
 }
