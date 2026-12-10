@@ -1,0 +1,319 @@
+mod dispatch;
+mod parse;
+
+use dispatch::handle_incoming;
+
+use crate::protocol::{path_to_uri, read_message, write_message};
+use crate::registry::LspLanguage;
+use crate::types::LspEvent;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+enum PendingRequest {
+    Diagnostics(PathBuf),
+    Completion { path: PathBuf, seq: u64 },
+    Definition { seq: u64 },
+    Hover { seq: u64, line: usize, col: usize },
+}
+
+pub struct LspClient {
+    child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    next_id: AtomicI64,
+    ready: Arc<AtomicBool>,
+    supports_pull: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
+    pending: Arc<Mutex<HashMap<i64, PendingRequest>>>,
+}
+
+impl LspClient {
+    pub fn spawn(
+        lang: LspLanguage,
+        binary: &Path,
+        root_dir: &Path,
+        event_tx: Sender<LspEvent>,
+    ) -> Result<Self, String> {
+        let mut child = Command::new(binary)
+            .args(lang.server_args())
+            .current_dir(root_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn {}: {}", lang.server_name(), e))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to open LSP stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to open LSP stdout".to_string())?;
+
+        let stdin = Arc::new(Mutex::new(stdin));
+        let ready = Arc::new(AtomicBool::new(false));
+        let supports_pull = Arc::new(AtomicBool::new(false));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+
+        let reader_stdin = Arc::clone(&stdin);
+        let reader_ready = Arc::clone(&ready);
+        let reader_supports_pull = Arc::clone(&supports_pull);
+        let reader_shutting_down = Arc::clone(&shutting_down);
+        let reader_pending = Arc::clone(&pending);
+
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(Some(msg)) = read_message(&mut reader) {
+                handle_incoming(
+                    lang,
+                    &msg,
+                    &reader_stdin,
+                    &reader_ready,
+                    &reader_supports_pull,
+                    &reader_pending,
+                    &event_tx,
+                );
+            }
+            if !reader_shutting_down.load(Ordering::Acquire) {
+                let _ = event_tx.send(LspEvent::ServerError {
+                    lang,
+                    message: "server exited unexpectedly".to_string(),
+                });
+            }
+        });
+
+        let client = Self {
+            child,
+            stdin,
+            next_id: AtomicI64::new(1),
+            ready,
+            supports_pull,
+            shutting_down,
+            pending,
+        };
+
+        client.send_initialize(root_dir)?;
+        Ok(client)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    fn send_initialize(&self, root_dir: &Path) -> Result<(), String> {
+        let root_uri = path_to_uri(root_dir);
+        let root_name = root_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace");
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "processId": std::process::id(),
+                "clientInfo": { "name": "nivra", "version": "0.1.0" },
+                "rootUri": root_uri,
+                "workspaceFolders": [{ "uri": root_uri, "name": root_name }],
+                "capabilities": {
+                    "window": {
+                        "workDoneProgress": true
+                    },
+                    "workspace": {
+                        "configuration": true,
+                        "diagnostics": {
+                            "refreshSupport": true
+                        }
+                    },
+                    "textDocument": {
+                        "synchronization": {
+                            "didSave": true,
+                            "dynamicRegistration": false
+                        },
+                        "publishDiagnostics": {
+                            "relatedInformation": false
+                        },
+                        "diagnostic": {
+                            "dynamicRegistration": false
+                        },
+                        "completion": {
+                            "completionItem": {
+                                "snippetSupport": false
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        self.send(&req)
+    }
+
+    pub fn did_open(&self, path: &Path, lang: LspLanguage, version: i32, text: &str) {
+        if !self.is_ready() {
+            return;
+        }
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": path_to_uri(path),
+                    "languageId": lang.language_id(),
+                    "version": version,
+                    "text": text
+                }
+            }
+        });
+        let _ = self.send(&msg);
+    }
+
+    pub fn did_change(&self, path: &Path, version: i32, text: &str) {
+        if !self.is_ready() {
+            return;
+        }
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {
+                    "uri": path_to_uri(path),
+                    "version": version
+                },
+                "contentChanges": [{ "text": text }]
+            }
+        });
+        let _ = self.send(&msg);
+    }
+
+    pub fn did_save(&self, path: &Path, text: &str) {
+        if !self.is_ready() {
+            return;
+        }
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": {
+                "textDocument": { "uri": path_to_uri(path) },
+                "text": text
+            }
+        });
+        let _ = self.send(&msg);
+    }
+
+    pub fn request_diagnostics(&self, path: &Path) {
+        if !self.is_ready() || !self.supports_pull.load(Ordering::Acquire) {
+            return;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(id, PendingRequest::Diagnostics(key));
+        }
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/diagnostic",
+            "params": {
+                "textDocument": { "uri": path_to_uri(path) }
+            }
+        });
+        let _ = self.send(&req);
+    }
+
+    pub fn request_completion(&self, path: &Path, line: usize, col: usize, seq: u64) {
+        if !self.is_ready() {
+            return;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(id, PendingRequest::Completion { path: key, seq });
+        }
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": col }
+            }
+        });
+        let _ = self.send(&req);
+    }
+
+    pub fn request_definition(&self, path: &Path, line: usize, col: usize, seq: u64) {
+        if !self.is_ready() {
+            return;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(id, PendingRequest::Definition { seq });
+        }
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/definition",
+            "params": {
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": col }
+            }
+        });
+        let _ = self.send(&req);
+    }
+
+    pub fn request_hover(&self, path: &Path, line: usize, col: usize, seq: u64) {
+        if !self.is_ready() {
+            return;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(id, PendingRequest::Hover { seq, line, col });
+        }
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": col }
+            }
+        });
+        let _ = self.send(&req);
+    }
+
+    fn send(&self, payload: &Value) -> Result<(), String> {
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| "LSP stdin lock poisoned".to_string())?;
+        write_message(&mut *guard, payload).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for LspClient {
+    fn drop(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let shutdown = json!({
+            "jsonrpc": "2.0",
+            "id": self.next_id.fetch_add(1, Ordering::Relaxed),
+            "method": "shutdown",
+            "params": null
+        });
+        let _ = self.send(&shutdown);
+        let _ = self.send(&json!({ "jsonrpc": "2.0", "method": "exit" }));
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

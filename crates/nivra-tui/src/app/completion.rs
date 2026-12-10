@@ -1,0 +1,206 @@
+use super::{App, Focus};
+use nivra_lsp::{CompletionItem, LspEvent};
+use std::time::Duration;
+
+pub struct CompletionPopup {
+    pub items: Vec<CompletionItem>,
+    pub filtered: Vec<usize>,
+    pub selected: usize,
+    pub scroll_y: usize,
+    pub start_row: usize,
+    pub start_col: usize,
+}
+
+impl CompletionPopup {
+    pub fn new(
+        items: Vec<CompletionItem>,
+        start_row: usize,
+        start_col: usize,
+        prefix: &str,
+    ) -> Self {
+        let mut popup = Self {
+            items,
+            filtered: Vec::new(),
+            selected: 0,
+            scroll_y: 0,
+            start_row,
+            start_col,
+        };
+        popup.refilter(prefix);
+        popup
+    }
+
+    pub fn refilter(&mut self, prefix: &str) {
+        let needle = prefix.to_lowercase();
+        self.filtered = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                needle.is_empty() || item.filter_text.to_lowercase().contains(&needle)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if !needle.is_empty() {
+            self.filtered.sort_by_key(|&i| {
+                let starts = self.items[i]
+                    .filter_text
+                    .to_lowercase()
+                    .starts_with(&needle);
+                (!starts, self.items[i].label.len())
+            });
+        }
+
+        self.selected = 0;
+        self.scroll_y = 0;
+    }
+
+    pub fn move_up(&mut self) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        if self.selected == 0 {
+            self.selected = self.filtered.len() - 1;
+        } else {
+            self.selected -= 1;
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + 1) % self.filtered.len();
+    }
+
+    pub fn adjust_scroll(&mut self, view_height: usize) {
+        if view_height == 0 {
+            return;
+        }
+        if self.selected < self.scroll_y {
+            self.scroll_y = self.selected;
+        } else if self.selected >= self.scroll_y + view_height {
+            self.scroll_y = self.selected + 1 - view_height;
+        }
+    }
+
+    pub fn selected_item(&self) -> Option<&CompletionItem> {
+        let &idx = self.filtered.get(self.selected)?;
+        self.items.get(idx)
+    }
+}
+
+impl App {
+    pub(super) fn handle_completion_event(&mut self, event: LspEvent) {
+        if let LspEvent::Completions { path, seq, items } = event {
+            if seq == self.completion_seq && !items.is_empty() {
+                let active_matches = self
+                    .workspace
+                    .active()
+                    .file_path
+                    .as_ref()
+                    .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+                    .is_some_and(|p| p == path);
+                if active_matches && self.focus == Focus::Editor {
+                    let (start_row, start_col, prefix) = self.completion_prefix();
+                    let popup = CompletionPopup::new(items, start_row, start_col, &prefix);
+                    if !popup.filtered.is_empty() {
+                        self.completion = Some(popup);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn poll_completion_debounce(&mut self) {
+        if let Some(since) = self.completion_pending_since {
+            if since.elapsed() >= Duration::from_millis(100) {
+                self.completion_pending_since = None;
+                if self.focus == Focus::Editor && self.completion.is_none() {
+                    self.trigger_completion();
+                }
+            }
+        }
+    }
+
+    fn completion_prefix(&self) -> (usize, usize, String) {
+        let editor = self.workspace.active();
+        let row = editor.cursor_row;
+        let col = editor.cursor_col;
+        let line = editor.buffer.line(row).to_string();
+        let chars: Vec<char> = line.trim_end_matches(&['\r', '\n'][..]).chars().collect();
+        let end = col.min(chars.len());
+        let mut start = end;
+        while start > 0 && (chars[start - 1].is_alphanumeric() || chars[start - 1] == '_') {
+            start -= 1;
+        }
+        let prefix: String = chars[start..end].iter().collect();
+        (row, start, prefix)
+    }
+
+    pub(super) fn trigger_completion(&mut self) {
+        self.flush_lsp_changes();
+        let editor = self.workspace.active();
+        let Some(ref path) = editor.file_path else {
+            return;
+        };
+        let row = editor.cursor_row;
+        let col = editor.cursor_col;
+        self.completion_seq = self.completion_seq.wrapping_add(1);
+        self.lsp
+            .request_completion(path, row, col, self.completion_seq);
+    }
+
+    pub(super) fn accept_completion(&mut self) {
+        let Some(popup) = self.completion.take() else {
+            return;
+        };
+        let Some(insert_text) = popup.selected_item().map(|i| i.insert_text.clone()) else {
+            return;
+        };
+        let cur_col = self.workspace.active().cursor_col;
+        let remove_len = cur_col.saturating_sub(popup.start_col);
+
+        self.edit_active(|e| {
+            for _ in 0..remove_len {
+                e.backspace();
+            }
+            e.insert_str(&insert_text);
+        });
+    }
+
+    pub(super) fn update_completion_filter(&mut self) {
+        let (row, start_col, prefix) = self.completion_prefix();
+        let cur_col = self.workspace.active().cursor_col;
+        let after_trigger = {
+            let line = self.workspace.active().buffer.line(row).to_string();
+            let chars: Vec<char> = line.chars().collect();
+            start_col > 0 && matches!(chars.get(start_col - 1), Some('.') | Some(':'))
+        };
+
+        if let Some(popup) = self.completion.as_mut() {
+            if row != popup.start_row
+                || cur_col < popup.start_col
+                || start_col != popup.start_col
+                || (prefix.is_empty() && !after_trigger)
+            {
+                self.completion = None;
+                return;
+            }
+            popup.refilter(&prefix);
+            if popup.filtered.is_empty() {
+                self.completion = None;
+            }
+        }
+    }
+
+    pub(super) fn is_double_colon_before_cursor(&self) -> bool {
+        let editor = self.workspace.active();
+        let line = editor.buffer.line(editor.cursor_row).to_string();
+        let chars: Vec<char> = line.chars().collect();
+        editor.cursor_col >= 2
+            && chars.get(editor.cursor_col - 1) == Some(&':')
+            && chars.get(editor.cursor_col - 2) == Some(&':')
+    }
+}

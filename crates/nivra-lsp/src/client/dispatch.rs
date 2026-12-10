@@ -1,0 +1,174 @@
+use super::parse::{
+    parse_completions, parse_definition, parse_diagnostic_items, parse_hover,
+    parse_publish_diagnostics,
+};
+use super::PendingRequest;
+use crate::protocol::write_message;
+use crate::registry::LspLanguage;
+use crate::types::LspEvent;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::process::ChildStdin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+pub(super) fn handle_incoming(
+    lang: LspLanguage,
+    msg: &Value,
+    stdin: &Arc<Mutex<ChildStdin>>,
+    ready: &Arc<AtomicBool>,
+    supports_pull: &Arc<AtomicBool>,
+    pending: &Arc<Mutex<HashMap<i64, PendingRequest>>>,
+    event_tx: &Sender<LspEvent>,
+) {
+    if msg.get("method").is_none() {
+        handle_response(
+            lang,
+            msg,
+            stdin,
+            ready,
+            supports_pull,
+            pending,
+            event_tx,
+        );
+        return;
+    }
+
+    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+        return;
+    };
+
+    // Acknowledge server-to-client requests so the language server does not stall.
+    if let Some(id) = msg.get("id") {
+        let result = match method {
+            "workspace/configuration" => {
+                let count = msg
+                    .pointer("/params/items")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                Value::Array(vec![json!({}); count])
+            }
+            _ => Value::Null,
+        };
+
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result
+        });
+        if let Ok(mut guard) = stdin.lock() {
+            let _ = write_message(&mut *guard, &reply);
+        }
+
+        if method == "workspace/diagnostic/refresh" {
+            let _ = event_tx.send(LspEvent::DiagnosticRefresh { lang });
+        }
+        return;
+    }
+
+    match method {
+        "textDocument/publishDiagnostics" => {
+            if let Some(params) = msg.get("params") {
+                if let Some((path, items)) = parse_publish_diagnostics(params) {
+                    let _ = event_tx.send(LspEvent::Diagnostics { path, items });
+                }
+            }
+        }
+        "$/progress" => handle_progress(lang, msg, event_tx),
+        _ => {}
+    }
+}
+
+fn handle_response(
+    lang: LspLanguage,
+    msg: &Value,
+    stdin: &Arc<Mutex<ChildStdin>>,
+    ready: &Arc<AtomicBool>,
+    supports_pull: &Arc<AtomicBool>,
+    pending: &Arc<Mutex<HashMap<i64, PendingRequest>>>,
+    event_tx: &Sender<LspEvent>,
+) {
+    let Some(id) = msg.get("id").and_then(Value::as_i64) else {
+        return;
+    };
+
+    if id == 1 && msg.get("result").is_some() {
+        let has_pull = msg
+            .pointer("/result/capabilities/diagnosticProvider")
+            .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+        supports_pull.store(has_pull, Ordering::Release);
+
+        let initialized = json!({
+            "jsonrpc": "2.0",
+            "method": "initialized",
+            "params": {}
+        });
+        if let Ok(mut guard) = stdin.lock() {
+            let _ = write_message(&mut *guard, &initialized);
+        }
+        ready.store(true, Ordering::Release);
+        let _ = event_tx.send(LspEvent::ServerStarted { lang });
+        return;
+    }
+
+    let req = pending.lock().ok().and_then(|mut map| map.remove(&id));
+    match req {
+        Some(PendingRequest::Diagnostics(path)) => {
+            if let Some(raw_items) = msg.pointer("/result/items").and_then(Value::as_array) {
+                let items = parse_diagnostic_items(raw_items);
+                let _ = event_tx.send(LspEvent::PullDiagnostics { path, items });
+            }
+        }
+        Some(PendingRequest::Completion { path, seq }) => {
+            let items = msg
+                .get("result")
+                .map(parse_completions)
+                .unwrap_or_default();
+            let _ = event_tx.send(LspEvent::Completions { path, seq, items });
+        }
+        Some(PendingRequest::Definition { seq }) => {
+            let target = msg.get("result").and_then(parse_definition);
+            let _ = event_tx.send(LspEvent::Definition { seq, target });
+        }
+        Some(PendingRequest::Hover { seq, line, col }) => {
+            let info = msg.get("result").and_then(|r| parse_hover(r, line, col));
+            let _ = event_tx.send(LspEvent::Hover { seq, info });
+        }
+        None => {}
+    }
+}
+
+fn handle_progress(lang: LspLanguage, msg: &Value, event_tx: &Sender<LspEvent>) {
+    let Some(value) = msg.pointer("/params/value") else {
+        return;
+    };
+    let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "begin" | "report" => {
+            let title = value.get("title").and_then(Value::as_str).unwrap_or("");
+            let detail = value.get("message").and_then(Value::as_str).unwrap_or("");
+            let text = match (title.is_empty(), detail.is_empty()) {
+                (false, false) => format!("{}: {}", title, detail),
+                (false, true) => title.to_string(),
+                (true, false) => detail.to_string(),
+                (true, true) => String::new(),
+            };
+            if !text.is_empty() {
+                let _ = event_tx.send(LspEvent::Progress {
+                    lang,
+                    message: Some(text),
+                });
+            }
+        }
+        "end" => {
+            let _ = event_tx.send(LspEvent::Progress {
+                lang,
+                message: None,
+            });
+            let _ = event_tx.send(LspEvent::DiagnosticRefresh { lang });
+        }
+        _ => {}
+    }
+}

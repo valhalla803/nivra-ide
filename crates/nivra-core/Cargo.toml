@@ -1,0 +1,9 @@
+[package]
+name = "nivra-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ropey = "1.6"
+syntect = "5.2"

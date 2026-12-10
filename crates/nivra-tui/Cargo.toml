@@ -1,0 +1,19 @@
+[package]
+name = "nivra-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nivra"
+path = "src/main.rs"
+
+[dependencies]
+nivra-core = { path = "../nivra-core" }
+nivra-lsp = { path = "../nivra-lsp" }
+ratatui = "0.29"
+crossterm = "0.28"
+devicons = "0.6.13"
+arboard = "3.4"
+portable-pty = "0.8"
+vt100 = "0.15"

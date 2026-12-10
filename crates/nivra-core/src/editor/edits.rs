@@ -1,0 +1,317 @@
+use super::Editor;
+use crate::history::{EditKind, EditOp};
+use crate::search::SearchMatch;
+use crate::smart_edit;
+
+impl Editor {
+    pub fn delete_selection(&mut self) -> bool {
+        let Some(((sr, sc), (er, ec))) = self.selection_range() else {
+            self.selection_anchor = None;
+            return false;
+        };
+
+        let start = self.pos_to_char_idx(sr, sc);
+        let end = self.pos_to_char_idx(er, ec);
+        self.remove_range(start, end, (sr, sc));
+        self.selection_anchor = None;
+        true
+    }
+
+    pub(super) fn remove_range(&mut self, start: usize, end: usize, cursor_after: (usize, usize)) {
+        if start >= end {
+            return;
+        }
+        let cursor_before = (self.cursor_row, self.cursor_col);
+        let removed = self.buffer.slice(start..end).to_string();
+        self.buffer.remove(start..end);
+        (self.cursor_row, self.cursor_col) = cursor_after;
+
+        self.history.push(EditOp {
+            kind: EditKind::Delete,
+            idx: start,
+            text: removed,
+            cursor_before,
+            cursor_after,
+        });
+        self.is_dirty = !self.history.is_at_saved();
+    }
+
+    pub(super) fn insert_raw(&mut self, text: &str, cursor_after: (usize, usize)) {
+        if text.is_empty() {
+            return;
+        }
+        let cursor_before = (self.cursor_row, self.cursor_col);
+        let idx = self.cursor_char_idx();
+
+        self.buffer.insert(idx, text);
+        (self.cursor_row, self.cursor_col) = cursor_after;
+
+        self.history.push(EditOp {
+            kind: EditKind::Insert,
+            idx,
+            text: text.to_string(),
+            cursor_before,
+            cursor_after,
+        });
+        self.is_dirty = !self.history.is_at_saved();
+    }
+
+    pub fn insert_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.delete_selection();
+        let mut row = self.cursor_row;
+        let mut col = self.cursor_col;
+        for c in text.chars() {
+            if c == '\n' {
+                row += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        self.insert_raw(text, (row, col));
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        // Wrap the current selection when typing an opening bracket or quote.
+        if let Some(selected) = self.selected_text() {
+            if let Some(close) = smart_edit::closing_pair(c) {
+                self.delete_selection();
+                let wrapped = format!("{}{}{}", c, selected, close);
+                self.insert_str(&wrapped);
+                return;
+            }
+            self.delete_selection();
+        }
+
+        let idx = self.cursor_char_idx();
+        let prev = if idx > 0 {
+            Some(self.buffer.char(idx - 1))
+        } else {
+            None
+        };
+        let next = if idx < self.buffer.len_chars() {
+            Some(self.buffer.char(idx))
+        } else {
+            None
+        };
+
+        // Step over an already-inserted closing character instead of duplicating it.
+        if smart_edit::is_closing_char(c) && next == Some(c) {
+            self.cursor_col += 1;
+            return;
+        }
+
+        if let Some(close) = smart_edit::closing_pair(c) {
+            if smart_edit::should_auto_close(c, prev, next) {
+                let pair = format!("{}{}", c, close);
+                self.insert_raw(&pair, (self.cursor_row, self.cursor_col + 1));
+                return;
+            }
+        }
+
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        self.insert_raw(s, (self.cursor_row, self.cursor_col + 1));
+    }
+
+    pub fn insert_newline(&mut self) {
+        self.delete_selection();
+
+        let idx = self.cursor_char_idx();
+        let prev = if idx > 0 {
+            Some(self.buffer.char(idx - 1))
+        } else {
+            None
+        };
+        let next = if idx < self.buffer.len_chars() {
+            Some(self.buffer.char(idx))
+        } else {
+            None
+        };
+
+        let line_str = self.buffer.line(self.cursor_row).to_string();
+        let before_cursor: String = line_str.chars().take(self.cursor_col).collect();
+        let base_indent = smart_edit::leading_whitespace(&line_str);
+        let extra = " ".repeat(smart_edit::INDENT_SIZE);
+
+        if smart_edit::is_between_brackets(prev, next) {
+            let inner_indent = format!("{}{}", base_indent, extra);
+            let text = format!("\n{}\n{}", inner_indent, base_indent);
+            let target = (self.cursor_row + 1, inner_indent.chars().count());
+            self.insert_raw(&text, target);
+            return;
+        }
+
+        let new_indent = if smart_edit::should_increase_indent(&before_cursor) {
+            format!("{}{}", base_indent, extra)
+        } else {
+            base_indent
+        };
+
+        let text = format!("\n{}", new_indent);
+        let target = (self.cursor_row + 1, new_indent.chars().count());
+        self.insert_raw(&text, target);
+    }
+
+    pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        if self.cursor_col == 0 && self.cursor_row == 0 {
+            return;
+        }
+
+        let idx = self.cursor_char_idx();
+
+        // Remove both characters when backspacing inside an empty pair like () or "".
+        if idx > 0 && idx < self.buffer.len_chars() {
+            let prev = self.buffer.char(idx - 1);
+            let next = self.buffer.char(idx);
+            if smart_edit::is_matching_pair(prev, next) {
+                self.remove_range(idx - 1, idx + 1, (self.cursor_row, self.cursor_col - 1));
+                return;
+            }
+        }
+
+        let new_pos = if self.cursor_col > 0 {
+            (self.cursor_row, self.cursor_col - 1)
+        } else {
+            (self.cursor_row - 1, self.line_len(self.cursor_row - 1))
+        };
+        self.remove_range(idx - 1, idx, new_pos);
+    }
+
+    pub fn delete_word_backward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let end = self.cursor_char_idx();
+        if end == 0 {
+            return;
+        }
+
+        if self.cursor_col == 0 {
+            let new_pos = (self.cursor_row - 1, self.line_len(self.cursor_row - 1));
+            self.remove_range(end - 1, end, new_pos);
+            return;
+        }
+
+        let line_start = self.buffer.line_to_char(self.cursor_row);
+        let mut start = end;
+
+        while start > line_start && self.buffer.char(start - 1).is_whitespace() {
+            start -= 1;
+        }
+
+        if start > line_start {
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            if is_word(self.buffer.char(start - 1)) {
+                while start > line_start && is_word(self.buffer.char(start - 1)) {
+                    start -= 1;
+                }
+            } else {
+                while start > line_start
+                    && !self.buffer.char(start - 1).is_whitespace()
+                    && !is_word(self.buffer.char(start - 1))
+                {
+                    start -= 1;
+                }
+            }
+        }
+
+        let new_pos = self.char_idx_to_pos(start);
+        self.remove_range(start, end, new_pos);
+    }
+
+    pub fn delete_line(&mut self) {
+        self.selection_anchor = None;
+        let total_lines = self.buffer.len_lines();
+        let start = self.buffer.line_to_char(self.cursor_row);
+        let end = if self.cursor_row + 1 < total_lines {
+            self.buffer.line_to_char(self.cursor_row + 1)
+        } else {
+            self.buffer.len_chars()
+        };
+
+        if self.cursor_row + 1 == total_lines && self.cursor_row > 0 {
+            let mut del_start = start - 1;
+            if del_start > 0 && self.buffer.char(del_start - 1) == '\r' {
+                del_start -= 1;
+            }
+            self.remove_range(del_start, end, (self.cursor_row - 1, 0));
+        } else if start < end {
+            self.remove_range(start, end, (self.cursor_row, 0));
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(op) = self.history.pop_undo() else {
+            return false;
+        };
+        self.selection_anchor = None;
+
+        match op.kind {
+            EditKind::Insert => {
+                let end = op.idx + op.text.chars().count();
+                self.buffer.remove(op.idx..end);
+            }
+            EditKind::Delete => {
+                self.buffer.insert(op.idx, &op.text);
+            }
+        }
+
+        (self.cursor_row, self.cursor_col) = op.cursor_before;
+        self.is_dirty = !self.history.is_at_saved();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(op) = self.history.pop_redo() else {
+            return false;
+        };
+        self.selection_anchor = None;
+
+        match op.kind {
+            EditKind::Insert => {
+                self.buffer.insert(op.idx, &op.text);
+            }
+            EditKind::Delete => {
+                let end = op.idx + op.text.chars().count();
+                self.buffer.remove(op.idx..end);
+            }
+        }
+
+        (self.cursor_row, self.cursor_col) = op.cursor_after;
+        self.is_dirty = !self.history.is_at_saved();
+        true
+    }
+
+    pub fn replace_range(&mut self, start: usize, end: usize, replacement: &str) {
+        self.selection_anchor = None;
+        let start_pos = self.char_idx_to_pos(start);
+        self.remove_range(start, end, start_pos);
+        self.jump_to(start_pos.0, start_pos.1);
+        if !replacement.is_empty() {
+            self.insert_str(replacement);
+        }
+    }
+
+    pub fn replace_all(&mut self, matches: &[SearchMatch], replacement: &str) {
+        if matches.is_empty() {
+            return;
+        }
+        self.selection_anchor = None;
+        // Replace from bottom to top so earlier character offsets remain valid.
+        for m in matches.iter().rev() {
+            let start_pos = self.char_idx_to_pos(m.start_char);
+            self.remove_range(m.start_char, m.end_char, start_pos);
+            self.jump_to(start_pos.0, start_pos.1);
+            if !replacement.is_empty() {
+                self.insert_str(replacement);
+            }
+        }
+    }
+}

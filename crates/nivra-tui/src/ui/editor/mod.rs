@@ -1,0 +1,234 @@
+mod chrome;
+mod spans;
+
+use chrome::{render_search_bar, render_tabs};
+use spans::push_highlighted_spans;
+
+use crate::app::{App, Focus};
+use crate::theme;
+use nivra_core::HighlightSpan;
+use nivra_lsp::{Diagnostic, DiagnosticSeverity};
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::Paragraph,
+    Frame,
+};
+
+pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
+    let t = theme::current();
+    let search_height = match &app.search {
+        Some(bar) if bar.show_replace => 2,
+        Some(_) => 1,
+        None => 0,
+    };
+
+    let cursor_diag = app.diagnostic_at_cursor().cloned();
+    let diag_bar_height: u16 = if cursor_diag.is_some() { 1 } else { 0 };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(search_height),
+            Constraint::Min(1),
+            Constraint::Length(diag_bar_height),
+        ])
+        .split(area);
+
+    app.layout.tab_bar = chunks[0];
+    render_tabs(frame, app, chunks[0]);
+
+    if let Some(bar) = &app.search {
+        render_search_bar(frame, bar, chunks[1]);
+    }
+
+    let text_area = chunks[2];
+    let gutter_width: u16 = 6;
+    app.layout.editor_text = text_area;
+    app.layout.gutter_width = gutter_width;
+
+    let view_height = text_area.height as usize;
+    let view_width = text_area.width.saturating_sub(gutter_width) as usize;
+    app.last_view_height = view_height.max(1);
+
+    let search_matches: Vec<(usize, usize, usize, bool)> = app
+        .search
+        .as_ref()
+        .map(|bar| {
+            bar.state
+                .matches
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.row, m.start_col, m.end_col, bar.state.current == Some(i)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let file_diags = app.active_diagnostics().to_vec();
+
+    let editor = app.workspace.active_mut();
+    editor.adjust_scroll(view_height, view_width);
+
+    let selection = editor.selection_range();
+    let total_lines = editor.buffer.len_lines();
+    let end_row = (editor.scroll_y + view_height).min(total_lines);
+
+    let mut lines = Vec::with_capacity(view_height);
+
+    for row in editor.scroll_y..end_row {
+        let is_current = row == editor.cursor_row;
+        let row_bg = if is_current && selection.is_none() {
+            t.bg_surface
+        } else {
+            Color::Reset
+        };
+
+        let sel_cols = selection.and_then(|((sr, sc), (er, ec))| {
+            if row < sr || row > er {
+                None
+            } else if row == sr && row == er {
+                Some((sc, ec))
+            } else if row == sr {
+                Some((sc, usize::MAX))
+            } else if row == er {
+                Some((0, ec))
+            } else {
+                Some((0, usize::MAX))
+            }
+        });
+
+        let row_matches: Vec<(usize, usize, bool)> = search_matches
+            .iter()
+            .filter(|(r, _, _, _)| *r == row)
+            .map(|(_, s, e, active)| (*s, *e, *active))
+            .collect();
+
+        let row_diags: Vec<(usize, usize, DiagnosticSeverity)> = file_diags
+            .iter()
+            .filter(|d| row >= d.start_line && row <= d.end_line)
+            .map(|d| {
+                let s = if row == d.start_line { d.start_col } else { 0 };
+                let e = if row == d.end_line {
+                    d.end_col.max(s + 1)
+                } else {
+                    usize::MAX
+                };
+                (s, e, d.severity)
+            })
+            .collect();
+
+        let worst_severity = row_diags.iter().map(|(_, _, sev)| *sev).min();
+        let (marker, marker_color) = match worst_severity {
+            Some(DiagnosticSeverity::Error) => ("● ", Color::Rgb(243, 139, 168)),
+            Some(DiagnosticSeverity::Warning) => ("● ", Color::Rgb(249, 226, 175)),
+            Some(DiagnosticSeverity::Information | DiagnosticSeverity::Hint) => {
+                ("● ", Color::Rgb(137, 180, 250))
+            }
+            None => ("  ", t.text_muted),
+        };
+
+        let mut spans = vec![
+            Span::styled(
+                format!("{:>4}", row + 1),
+                Style::default()
+                    .fg(if is_current { t.accent } else { t.text_muted })
+                    .bg(row_bg),
+            ),
+            Span::styled(marker, Style::default().fg(marker_color).bg(row_bg)),
+        ];
+
+        let emitted = if let Some(hl_line) = editor.highlighted_lines.get(row) {
+            push_highlighted_spans(
+                &mut spans,
+                hl_line,
+                editor.scroll_x,
+                view_width,
+                row_bg,
+                sel_cols,
+                &row_matches,
+                &row_diags,
+            )
+        } else {
+            let raw = editor.buffer.line(row).to_string();
+            let clean = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
+            let fallback = [HighlightSpan {
+                text: clean,
+                rgb: (205, 214, 244),
+            }];
+            push_highlighted_spans(
+                &mut spans,
+                &fallback,
+                editor.scroll_x,
+                view_width,
+                row_bg,
+                sel_cols,
+                &row_matches,
+                &row_diags,
+            )
+        };
+
+        if is_current && selection.is_none() && emitted < view_width {
+            spans.push(Span::styled(
+                " ".repeat(view_width - emitted),
+                Style::default().bg(row_bg),
+            ));
+        }
+
+        lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(Paragraph::new(lines), text_area);
+
+    if let Some(diag) = cursor_diag {
+        render_diagnostic_bar(frame, &diag, chunks[3]);
+    }
+
+    if app.focus == Focus::Editor
+        && app.prompt.is_none()
+        && app.finder.is_none()
+        && app.search.is_none()
+        && app.palette.is_none()
+        && app.modal.is_none()
+    {
+        let cursor_x = text_area.x
+            + gutter_width
+            + (editor.cursor_col.saturating_sub(editor.scroll_x)) as u16;
+        let cursor_y = text_area.y + (editor.cursor_row.saturating_sub(editor.scroll_y)) as u16;
+        frame.set_cursor_position((cursor_x, cursor_y));
+    }
+}
+
+fn render_diagnostic_bar(frame: &mut Frame, diag: &Diagnostic, area: Rect) {
+    let t = theme::current();
+    let (icon, color) = match diag.severity {
+        DiagnosticSeverity::Error => ("✕", Color::Rgb(243, 139, 168)),
+        DiagnosticSeverity::Warning => ("▲", Color::Rgb(249, 226, 175)),
+        DiagnosticSeverity::Information | DiagnosticSeverity::Hint => {
+            ("ℹ", Color::Rgb(137, 180, 250))
+        }
+    };
+    let src = diag
+        .source
+        .as_deref()
+        .map(|s| format!("[{}] ", s))
+        .unwrap_or_default();
+    let diag_line = Line::from(vec![
+        Span::styled(
+            format!(" {} ", icon),
+            Style::default()
+                .fg(color)
+                .bg(t.bg_surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{}{}", src, diag.message),
+            Style::default().fg(t.text_main).bg(t.bg_surface),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(diag_line).style(Style::default().bg(t.bg_surface)),
+        area,
+    );
+}
