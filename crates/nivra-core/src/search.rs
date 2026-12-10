@@ -79,11 +79,7 @@ fn find_in_buffer(buffer: &Rope, query: &str, case_sensitive: bool) -> Vec<Searc
         return Vec::new();
     }
 
-    let query_chars: Vec<char> = if case_sensitive {
-        query.chars().collect()
-    } else {
-        query.chars().flat_map(|c| c.to_lowercase()).collect()
-    };
+    let query_chars: Vec<char> = query.chars().collect();
     let q_len = query_chars.len();
     if q_len == 0 {
         return Vec::new();
@@ -108,7 +104,7 @@ fn find_in_buffer(buffer: &Rope, query: &str, case_sensitive: bool) -> Vec<Searc
                 if case_sensitive {
                     lc == query_chars[i]
                 } else {
-                    lc.to_lowercase().next() == Some(query_chars[i])
+                    lc.to_lowercase().eq(query_chars[i].to_lowercase())
                 }
             });
 

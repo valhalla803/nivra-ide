@@ -1,7 +1,7 @@
 use crate::editor::Editor;
 use crate::syntax::SyntaxHighlighter;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub struct Workspace {
     pub buffers: Vec<Editor>,
@@ -41,13 +41,13 @@ impl Workspace {
     }
 
     pub fn open_file(&mut self, path: PathBuf) -> io::Result<()> {
-        let target = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let target = resolve_path(&path);
 
         // Focus the existing tab instead of opening a duplicate.
         if let Some(idx) = self.buffers.iter().position(|b| {
             b.file_path
                 .as_ref()
-                .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == target)
+                .map(|p| resolve_path(p) == target)
                 .unwrap_or(false)
         }) {
             self.active = idx;
@@ -66,6 +66,31 @@ impl Workspace {
         }
 
         Ok(())
+    }
+
+    pub fn reload_file(&mut self, path: &Path) -> io::Result<bool> {
+        let target = resolve_path(path);
+        let Some(idx) = self.buffers.iter().position(|b| {
+            b.file_path
+                .as_ref()
+                .map(|p| resolve_path(p) == target)
+                .unwrap_or(false)
+        }) else {
+            return Ok(false);
+        };
+
+        let existing_path = self.buffers[idx]
+            .file_path
+            .clone()
+            .unwrap_or_else(|| path.to_path_buf());
+        let old_row = self.buffers[idx].cursor_row;
+        let old_col = self.buffers[idx].cursor_col;
+
+        let mut reloaded = Editor::open(existing_path, &self.highlighter)?;
+        reloaded.jump_to(old_row, old_col);
+        self.buffers[idx] = reloaded;
+        self.active = idx;
+        Ok(true)
     }
 
     pub fn new_tab(&mut self) {
@@ -103,16 +128,18 @@ impl Workspace {
     }
 
     pub fn handle_path_renamed(&mut self, old_path: &Path, new_path: &Path) {
+        let old_resolved = resolve_path(old_path);
+        let new_resolved = resolve_path(new_path);
         for buf in &mut self.buffers {
             let Some(ref file_path) = buf.file_path else {
                 continue;
             };
             let resolved = resolve_path(file_path);
-            if let Ok(rel) = resolved.strip_prefix(old_path) {
+            if let Ok(rel) = resolved.strip_prefix(&old_resolved) {
                 let updated = if rel.as_os_str().is_empty() {
-                    new_path.to_path_buf()
+                    new_resolved.clone()
                 } else {
-                    new_path.join(rel)
+                    new_resolved.join(rel)
                 };
                 buf.file_path = Some(updated);
                 buf.refresh_highlights(&self.highlighter);
@@ -121,24 +148,36 @@ impl Workspace {
     }
 
     pub fn handle_path_deleted(&mut self, deleted_path: &Path) {
-        let active_was_removed = self
-            .buffers
-            .get(self.active)
-            .and_then(|b| b.file_path.as_ref())
-            .is_some_and(|p| resolve_path(p).starts_with(deleted_path));
+        let deleted_resolved = resolve_path(deleted_path);
+        let mut removed_before_active = 0usize;
+        let mut active_was_removed = false;
 
-        self.buffers.retain(|buf| {
-            buf.file_path
+        let mut keep = Vec::with_capacity(self.buffers.len());
+        for (idx, buf) in self.buffers.drain(..).enumerate() {
+            let matches_deleted = buf
+                .file_path
                 .as_ref()
-                .map(|p| !resolve_path(p).starts_with(deleted_path))
-                .unwrap_or(true)
-        });
+                .is_some_and(|p| resolve_path(p).starts_with(&deleted_resolved));
+            if matches_deleted {
+                if idx < self.active {
+                    removed_before_active += 1;
+                } else if idx == self.active {
+                    active_was_removed = true;
+                }
+            } else {
+                keep.push(buf);
+            }
+        }
+        self.buffers = keep;
 
         if self.buffers.is_empty() {
             self.buffers.push(Editor::new());
             self.active = 0;
-        } else if active_was_removed || self.active >= self.buffers.len() {
-            self.active = self.buffers.len() - 1;
+        } else {
+            self.active = self.active.saturating_sub(removed_before_active);
+            if active_was_removed || self.active >= self.buffers.len() {
+                self.active = self.buffers.len() - 1;
+            }
         }
     }
 
@@ -183,11 +222,34 @@ impl Workspace {
 }
 
 fn resolve_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+        if let Ok(canon_parent) = parent.canonicalize() {
+            return canon_parent.join(name);
+        }
     }
+    normalize_components(&abs)
+}
+
+fn normalize_components(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }

@@ -134,7 +134,7 @@ impl Editor {
 
         let line_str = self.buffer.line(self.cursor_row).to_string();
         let before_cursor: String = line_str.chars().take(self.cursor_col).collect();
-        let base_indent = smart_edit::leading_whitespace(&line_str);
+        let base_indent = smart_edit::leading_whitespace(&before_cursor);
         let extra = " ".repeat(smart_edit::INDENT_SIZE);
 
         if smart_edit::is_between_brackets(prev, next) {
@@ -176,12 +176,19 @@ impl Editor {
             }
         }
 
-        let new_pos = if self.cursor_col > 0 {
-            (self.cursor_row, self.cursor_col - 1)
+        if self.cursor_col > 0 {
+            self.remove_range(idx - 1, idx, (self.cursor_row, self.cursor_col - 1));
         } else {
-            (self.cursor_row - 1, self.line_len(self.cursor_row - 1))
-        };
-        self.remove_range(idx - 1, idx, new_pos);
+            let mut del_start = idx - 1;
+            if del_start > 0
+                && self.buffer.char(del_start) == '\n'
+                && self.buffer.char(del_start - 1) == '\r'
+            {
+                del_start -= 1;
+            }
+            let new_pos = (self.cursor_row - 1, self.line_len(self.cursor_row - 1));
+            self.remove_range(del_start, idx, new_pos);
+        }
     }
 
     pub fn delete_word_backward(&mut self) {
@@ -194,8 +201,15 @@ impl Editor {
         }
 
         if self.cursor_col == 0 {
+            let mut del_start = end - 1;
+            if del_start > 0
+                && self.buffer.char(del_start) == '\n'
+                && self.buffer.char(del_start - 1) == '\r'
+            {
+                del_start -= 1;
+            }
             let new_pos = (self.cursor_row - 1, self.line_len(self.cursor_row - 1));
-            self.remove_range(end - 1, end, new_pos);
+            self.remove_range(del_start, end, new_pos);
             return;
         }
 
